@@ -1,0 +1,6 @@
+{
+  "name": "NOVA AI",
+  "description": "Bilingual Bangla and English personal AI voice assistant powered by Gemini via Firebase AI Logic, with Room persistence, voice engine, wake-word mode, and tool calling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
