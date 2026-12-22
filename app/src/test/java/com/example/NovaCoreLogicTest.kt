@@ -135,4 +135,16 @@ class NovaCoreLogicTest {
         assertEquals("DEMO••••••ABCD", com.example.core.ApiKeyFormatter.mask(sample))
         assertEquals("", com.example.core.ApiKeyFormatter.mask("   "))
     }
+
+    @Test
+    fun voiceStopCommandDetector_recognizesStopPhrasesAndIgnoresNormalQuestions() {
+        assertTrue(com.example.domain.engine.VoiceStopCommandDetector.isStopCommand("Stop"))
+        assertTrue(com.example.domain.engine.VoiceStopCommandDetector.isStopCommand("stop listening!"))
+        assertTrue(com.example.domain.engine.VoiceStopCommandDetector.isStopCommand("Off koro"))
+        assertTrue(com.example.domain.engine.VoiceStopCommandDetector.isStopCommand("bondho koro"))
+        assertTrue(com.example.domain.engine.VoiceStopCommandDetector.isStopCommand("থামো"))
+        assertTrue(com.example.domain.engine.VoiceStopCommandDetector.isStopCommand("বন্ধ করো।"))
+        assertTrue(!com.example.domain.engine.VoiceStopCommandDetector.isStopCommand("What is the weather in Dhaka?"))
+        assertTrue(!com.example.domain.engine.VoiceStopCommandDetector.isStopCommand("আজকে কী বার?"))
+    }
 }

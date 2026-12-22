@@ -333,21 +333,38 @@ class AppLauncherTool(
     fun listLaunchableApps(): List<LaunchableApp> {
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_LAUNCHER) }
+        // IMPORTANT: Do NOT pass MATCH_DEFAULT_ONLY here — most launcher activities (WhatsApp,
+        // ChatGPT, Gemini, Facebook, NotebookLM, etc.) do not declare CATEGORY_DEFAULT and
+        // would otherwise be hidden from the list.
         val resolved = try {
-            pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
-        } catch (_: Exception) {
-            pm.queryIntentActivities(intent, 0)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, 0)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed querying launchable apps", e)
+            emptyList()
         }
         return resolved
             .filter { it.activityInfo.packageName != context.packageName }
             .map { info ->
+                val label = runCatching { info.loadLabel(pm)?.toString().orEmpty() }
+                    .getOrDefault("")
+                    .trim()
+                    .ifBlank { info.activityInfo.packageName }
                 LaunchableApp(
-                    appName = info.loadLabel(pm).toString(),
+                    appName = label,
                     packageName = info.activityInfo.packageName
                 )
             }
             .distinctBy { it.packageName }
             .sortedBy { it.appName.lowercase() }
+    }
+
+    suspend fun listLaunchableAppsAsync(): List<LaunchableApp> = withContext(Dispatchers.IO) {
+        listLaunchableApps()
     }
 
     fun launchPackage(packageName: String): Result<String> {

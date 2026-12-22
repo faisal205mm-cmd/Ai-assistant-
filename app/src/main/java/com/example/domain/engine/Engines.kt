@@ -22,7 +22,8 @@ interface VoiceEngine {
         languageMode: LanguageMode,
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        onNoSpeech: () -> Unit = {}
     )
 
     fun stopListening()
@@ -83,5 +84,66 @@ object LanguageDetector {
             }
         }
         return sb.toString()
+    }
+}
+
+/**
+ * Detects explicit user commands to end the continuous hands-free Voice Agent session
+ * in English, Bangla, or Banglish.
+ */
+object VoiceStopCommandDetector {
+    private val exactPhrases = setOf(
+        "stop",
+        "stop listening",
+        "stop talking",
+        "stop nova",
+        "exit",
+        "quit",
+        "bye",
+        "goodbye",
+        "bye nova",
+        "shut up",
+        "be quiet",
+        "turn off",
+        "off",
+        "off koro",
+        "off kore dao",
+        "bondho koro",
+        "bondho",
+        "thamo",
+        "chup",
+        "chup koro",
+        "chup thako",
+        "nova stop",
+        "nova off",
+        "hey nova stop",
+        "থামো",
+        "বন্ধ করো",
+        "বন্ধ",
+        "চুপ করো",
+        "চুপ",
+        "অফ করো",
+        "বাই"
+    )
+
+    private val containsPhrases = listOf(
+        "stop voice agent",
+        "stop listening",
+        "turn off voice",
+        "bondho koro",
+        "off kore dao",
+        "বন্ধ করে দাও",
+        "কথা বন্ধ করো"
+    )
+
+    fun isStopCommand(rawText: String): Boolean {
+        val normalized = rawText
+            .trim()
+            .lowercase()
+            .replace(Regex("[.,!?।]+"), "")
+            .replace(Regex("\\s+"), " ")
+        if (normalized.isEmpty()) return false
+        if (normalized in exactPhrases) return true
+        return containsPhrases.any { it in normalized }
     }
 }

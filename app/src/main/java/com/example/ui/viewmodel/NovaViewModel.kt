@@ -15,6 +15,7 @@ import com.example.domain.engine.BilingualDateParser
 import com.example.domain.engine.LanguageDetector
 import com.example.domain.engine.SafeExpressionEvaluator
 import com.example.domain.engine.VoiceCommandRouter
+import com.example.domain.engine.VoiceStopCommandDetector
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.ConnectedApp
 import com.example.domain.model.ConversationSummary
@@ -35,6 +36,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -62,7 +64,8 @@ data class AssistantUiState(
     val isWebSearching: Boolean = false,
     val lastCalcOutput: String = "",
     val lastCalcError: String? = null,
-    val installedApps: List<LaunchableApp> = emptyList()
+    val installedApps: List<LaunchableApp> = emptyList(),
+    val isLoadingApps: Boolean = false
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -129,9 +132,14 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _apiKeyFeedback = MutableStateFlow<Pair<Boolean, String>?>(null)
     val apiKeyFeedback: StateFlow<Pair<Boolean, String>?> = _apiKeyFeedback.asStateFlow()
 
+    private val _voiceAgentActive = MutableStateFlow(false)
+    val voiceAgentActive: StateFlow<Boolean> = _voiceAgentActive.asStateFlow()
+
     val deviceSettingShortcuts: List<SettingShortcut> get() = app.deviceSettingsTool.shortcuts
 
     private var activeJob: Job? = null
+    private var restartListenJob: Job? = null
+    private var consecutiveMicErrors = 0
 
     init {
         refreshInstalledApps()
@@ -140,13 +148,19 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 if (speaking && _uiState.value.orbState != OrbState.LISTENING) {
                     _uiState.value = _uiState.value.copy(
                         orbState = OrbState.SPEAKING,
-                        statusText = "Speaking · Tap Stop to interrupt"
+                        statusText = if (_voiceAgentActive.value) {
+                            "Speaking · Will listen again after"
+                        } else {
+                            "Speaking · Tap Stop to interrupt"
+                        }
                     )
                 } else if (!speaking && _uiState.value.orbState == OrbState.SPEAKING) {
-                    _uiState.value = _uiState.value.copy(
-                        orbState = OrbState.IDLE,
-                        statusText = "Ready · Tap the orb or speak"
-                    )
+                    if (!_voiceAgentActive.value) {
+                        _uiState.value = _uiState.value.copy(
+                            orbState = OrbState.IDLE,
+                            statusText = "Ready · Tap the orb or speak"
+                        )
+                    }
                 }
             }
         }
@@ -197,11 +211,22 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startVoiceListening() {
+        _voiceAgentActive.value = true
+        consecutiveMicErrors = 0
+        listenForNextTurn()
+    }
+
+    private fun listenForNextTurn() {
+        restartListenJob?.cancel()
         activeJob?.cancel()
         voice.stopSpeaking()
         _uiState.value = _uiState.value.copy(
             orbState = OrbState.LISTENING,
-            statusText = "Listening (Bangla / English)...",
+            statusText = if (_voiceAgentActive.value) {
+                "Voice Agent active · Speak now (say \"Stop\" to end)"
+            } else {
+                "Listening (Bangla / English)..."
+            },
             errorMessage = null,
             streamingReply = ""
         )
@@ -214,27 +239,122 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 )
             },
             onFinal = { finalText ->
-                sendUserMessage(finalText)
+                consecutiveMicErrors = 0
+                if (VoiceStopCommandDetector.isStopCommand(finalText)) {
+                    stopVoiceAgentByVoice(finalText)
+                } else {
+                    sendUserMessage(finalText)
+                }
             },
             onError = { err ->
-                _uiState.value = _uiState.value.copy(
-                    orbState = OrbState.ERROR,
-                    statusText = err,
-                    errorMessage = err
-                )
+                val lower = err.lowercase()
+                val fatal = "permission" in lower || "unavailable" in lower
+                if (_voiceAgentActive.value && !fatal && consecutiveMicErrors < 4) {
+                    consecutiveMicErrors += 1
+                    _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.LISTENING,
+                        statusText = "Reconnecting mic..."
+                    )
+                    scheduleNextVoiceTurn(1200L)
+                } else {
+                    _voiceAgentActive.value = false
+                    _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.ERROR,
+                        statusText = err,
+                        errorMessage = err
+                    )
+                }
+            },
+            onNoSpeech = {
+                if (_voiceAgentActive.value) {
+                    _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.LISTENING,
+                        statusText = "Listening... Say anything or \"Stop\" to end"
+                    )
+                    scheduleNextVoiceTurn(550L)
+                } else {
+                    _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.IDLE,
+                        statusText = "Didn't catch that · Tap the orb to speak"
+                    )
+                }
             }
         )
     }
 
+    private fun stopVoiceAgentByVoice(spokenText: String) {
+        restartListenJob?.cancel()
+        activeJob?.cancel()
+        _voiceAgentActive.value = false
+        voice.stopListening()
+        val isBangla = spokenText.any { it in '\u0980'..'\u09FF' } ||
+            settings.value.languageMode.code == "bn"
+        val bye = if (isBangla) "ঠিক আছে, আমি থামছি। আবার কথা বলতে চাইলে ট্যাপ করুন।" else "Okay, stopping voice mode. Tap the orb anytime to talk again."
+        _uiState.value = _uiState.value.copy(
+            orbState = OrbState.IDLE,
+            statusText = "Voice Agent stopped · Tap the orb to restart",
+            errorMessage = null,
+            activeToolBanner = null
+        )
+        if (settings.value.autoSpeakReplies) {
+            voice.speak(
+                text = bye,
+                detectedLanguage = if (isBangla) "bn" else "en",
+                settings = settings.value
+            )
+        }
+    }
+
+    private fun scheduleNextVoiceTurn(delayMs: Long) {
+        restartListenJob?.cancel()
+        if (!_voiceAgentActive.value) return
+        restartListenJob = viewModelScope.launch {
+            delay(delayMs)
+            if (
+                _voiceAgentActive.value &&
+                !voice.isSpeaking.value &&
+                _uiState.value.orbState != OrbState.THINKING &&
+                _uiState.value.pendingConfirmation == null
+            ) {
+                listenForNextTurn()
+            }
+        }
+    }
+
     fun interrupt() {
+        restartListenJob?.cancel()
+        restartListenJob = null
         activeJob?.cancel()
         activeJob = null
+        _voiceAgentActive.value = false
         voice.interrupt()
         _uiState.value = _uiState.value.copy(
             orbState = OrbState.IDLE,
-            statusText = "Stopped · Ready",
+            statusText = "Stopped · Tap the orb to start Voice Agent",
             activeToolBanner = null
         )
+    }
+
+    fun replayMessage(message: ChatMessage) {
+        if (message.content.isBlank()) return
+        restartListenJob?.cancel()
+        val currentSettings = settings.value
+        val msgLang = LanguageDetector.detectLanguage(message.content, currentSettings.languageMode)
+        voice.speak(
+            text = message.content,
+            detectedLanguage = msgLang,
+            settings = currentSettings,
+            onDone = {
+                if (_voiceAgentActive.value) scheduleNextVoiceTurn(450L)
+            },
+            onError = { err -> showToast(err) }
+        )
+    }
+
+    fun toggleAutoSpeak() {
+        val next = !settings.value.autoSpeakReplies
+        updateSettings { it.copy(autoSpeakReplies = next) }
+        showToast(if (next) "Voice replies ON" else "Voice replies muted")
     }
 
     fun sendUserMessage(rawText: String) {
@@ -543,34 +663,63 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         currentSettings: NovaSettings,
         suggestedMemory: String? = null
     ) {
+        val replyLang = LanguageDetector.detectLanguage(reply, currentSettings.languageMode)
         if (currentSettings.keepTranscriptHistory) {
-            repository.addMessage(convId, "assistant", reply, detectedLang, toolName, sources)
+            repository.addMessage(convId, "assistant", reply, replyLang, toolName, sources)
         }
+        val shouldSpeak = currentSettings.autoSpeakReplies || _voiceAgentActive.value
         _uiState.value = _uiState.value.copy(
-            orbState = OrbState.IDLE,
-            statusText = if (toolName != null) "Completed · ${toolName.replace('_', ' ')}" else "Ready",
+            orbState = if (shouldSpeak) OrbState.SPEAKING else OrbState.IDLE,
+            statusText = when {
+                shouldSpeak && _voiceAgentActive.value -> "Speaking · Will listen again after"
+                shouldSpeak -> "Speaking reply..."
+                toolName != null -> "Completed · ${toolName.replace('_', ' ')}"
+                else -> "Ready"
+            },
             streamingReply = reply,
             lastSources = sources,
             activeToolBanner = toolName?.replace('_', ' '),
             suggestedMemory = suggestedMemory
         )
-        if (currentSettings.autoSpeakReplies) {
+        if (shouldSpeak) {
             voice.speak(
                 text = reply,
-                detectedLanguage = detectedLang,
+                detectedLanguage = replyLang,
                 settings = currentSettings,
-                onError = { err -> showToast(err) }
+                onDone = {
+                    if (_voiceAgentActive.value) {
+                        scheduleNextVoiceTurn(450L)
+                    }
+                },
+                onError = { err ->
+                    showToast(err)
+                    if (_voiceAgentActive.value) {
+                        scheduleNextVoiceTurn(900L)
+                    }
+                }
             )
+        } else if (_voiceAgentActive.value) {
+            scheduleNextVoiceTurn(600L)
         }
     }
 
     private fun surfaceError(message: String) {
+        val wasAgentActive = _voiceAgentActive.value
+        _voiceAgentActive.value = false
+        restartListenJob?.cancel()
         _uiState.value = _uiState.value.copy(
             orbState = OrbState.ERROR,
             statusText = message,
             errorMessage = message,
             activeToolBanner = null
         )
+        if (wasAgentActive && settings.value.autoSpeakReplies) {
+            voice.speak(
+                text = message,
+                detectedLanguage = "en",
+                settings = settings.value
+            )
+        }
     }
 
     private fun mapFriendlyAiError(e: Exception): String {
@@ -736,7 +885,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshInstalledApps() {
         viewModelScope.launch {
-            _uiState.value = _uiState.value.copy(installedApps = app.appLauncherTool.listLaunchableApps())
+            _uiState.value = _uiState.value.copy(isLoadingApps = true)
+            val apps = app.appLauncherTool.listLaunchableAppsAsync()
+            _uiState.value = _uiState.value.copy(installedApps = apps, isLoadingApps = false)
         }
     }
 
@@ -901,6 +1052,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        restartListenJob?.cancel()
+        _voiceAgentActive.value = false
         voice.release()
         wakeWord.stop()
         super.onCleared()

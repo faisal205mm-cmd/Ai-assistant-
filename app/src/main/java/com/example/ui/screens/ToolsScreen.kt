@@ -44,6 +44,7 @@ import com.example.domain.model.ReminderParseResult
 import com.example.domain.model.SettingShortcut
 import com.example.domain.model.ToolExecutionResult
 import com.example.domain.model.ToolType
+import com.example.ui.components.AppIconImage
 import com.example.ui.components.SectionHeader
 import com.example.ui.theme.ElectricViolet
 import com.example.ui.theme.NovaCyan
@@ -71,6 +72,7 @@ fun ToolsScreen(
     onUpdateNote: (NoteItem) -> Unit,
     onDeleteNote: (Long) -> Unit,
     installedApps: List<LaunchableApp>,
+    isLoadingApps: Boolean = false,
     connectedApps: List<ConnectedApp>,
     contactsGranted: Boolean,
     onRequestContactsPermission: () -> Unit,
@@ -131,11 +133,11 @@ fun ToolsScreen(
                         onClick = { onLaunchApp(LaunchableApp(app.appName, app.packageName)) },
                         label = { Text(app.alias.ifBlank { app.appName }, style = MaterialTheme.typography.labelLarge) },
                         leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Default.Launch,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                                tint = NovaCyan
+                            AppIconImage(
+                                packageName = app.packageName,
+                                appName = app.appName,
+                                size = 22.dp,
+                                cornerRadius = 6.dp
                             )
                         },
                         shape = RoundedCornerShape(50),
@@ -205,6 +207,7 @@ fun ToolsScreen(
     if (showConnectDialog) {
         ConnectAppDialog(
             installedApps = installedApps,
+            isLoadingApps = isLoadingApps,
             connectedApps = connectedApps,
             onRefresh = onRefreshApps,
             onConnect = onConnectApp,

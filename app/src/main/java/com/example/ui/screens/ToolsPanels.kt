@@ -63,9 +63,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import com.example.domain.engine.BilingualDateParser
 import com.example.domain.engine.SafeExpressionEvaluator
 import com.example.domain.model.ConnectedApp
@@ -75,6 +82,7 @@ import com.example.domain.model.ReminderItem
 import com.example.domain.model.ReminderParseResult
 import com.example.domain.model.SettingShortcut
 import com.example.domain.model.ToolExecutionResult
+import com.example.ui.components.AppIconImage
 import com.example.ui.components.GlassCard
 import com.example.ui.theme.ElectricViolet
 import com.example.ui.theme.NovaCyan
@@ -674,9 +682,18 @@ fun AppLauncherPanel(
                     borderColor = NovaCyan.copy(alpha = 0.45f),
                     onClick = { onLaunch(LaunchableApp(connected.appName, connected.packageName)) }
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        AppIconImage(
+                            packageName = connected.packageName,
+                            appName = connected.appName,
+                            size = 42.dp,
+                            cornerRadius = 11.dp
+                        )
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(connected.appName, style = MaterialTheme.typography.titleMedium, color = NovaCyan)
+                            Text(connected.appName, style = MaterialTheme.typography.titleMedium, color = NovaCyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             val subtitle = if (connected.alias.isNotBlank()) "Voice alias: \"${connected.alias}\"" else connected.packageName
                             Text(
                                 text = subtitle,
@@ -720,9 +737,18 @@ fun AppLauncherPanel(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { onLaunch(appItem) }
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        AppIconImage(
+                            packageName = appItem.packageName,
+                            appName = appItem.appName,
+                            size = 42.dp,
+                            cornerRadius = 11.dp
+                        )
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(appItem.appName, style = MaterialTheme.typography.titleMedium)
+                            Text(appItem.appName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(appItem.packageName, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (isConnected) {
@@ -740,127 +766,233 @@ fun AppLauncherPanel(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConnectAppDialog(
     installedApps: List<LaunchableApp>,
+    isLoadingApps: Boolean = false,
     connectedApps: List<ConnectedApp>,
     onRefresh: () -> Unit,
     onConnect: (LaunchableApp, String) -> Unit,
     onDisconnect: (ConnectedApp) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var voiceAlias by rememberSaveable { mutableStateOf("") }
+    var showOnlyConnected by rememberSaveable { mutableStateOf(false) }
+
     val connectedByPackage = remember(connectedApps) { connectedApps.associateBy { it.packageName } }
-    val filteredApps = remember(installedApps, searchQuery) {
-        if (searchQuery.isBlank()) installedApps
-        else installedApps.filter {
+    val filteredApps = remember(installedApps, connectedApps, searchQuery, showOnlyConnected) {
+        val base = if (showOnlyConnected) {
+            connectedApps.map { LaunchableApp(it.appName, it.packageName) }
+        } else {
+            installedApps
+        }
+        if (searchQuery.isBlank()) base
+        else base.filter {
             it.appName.contains(searchQuery, ignoreCase = true) ||
-                it.packageName.contains(searchQuery, ignoreCase = true)
+                it.packageName.contains(searchQuery, ignoreCase = true) ||
+                connectedByPackage[it.packageName]?.alias?.contains(searchQuery, ignoreCase = true) == true
         }
     }
 
-    AlertDialog(
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = NovaSurfaceElevated,
-        title = {
+        contentColor = Color.White
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.88f)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("Connect Mobile App", style = MaterialTheme.typography.titleLarge)
-                IconButton(onClick = onRefresh) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Refresh installed apps", tint = NovaCyan)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Connect Mobile Apps", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = if (isLoadingApps && installedApps.isEmpty()) {
+                            "Scanning installed apps..."
+                        } else {
+                            "${installedApps.size} installed · ${connectedApps.size} connected"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NovaCyan
+                    )
+                }
+                IconButton(
+                    onClick = onRefresh,
+                    modifier = Modifier.testTag("refresh_installed_apps_button")
+                ) {
+                    if (isLoadingApps) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = NovaCyan
+                        )
+                    } else {
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh installed apps", tint = NovaCyan)
+                    }
                 }
             }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Select any installed app on your phone to connect with NOVA AI for 1-tap launch and voice commands.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search mobile apps...") },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("connect_app_search_input")
-                )
-                OutlinedTextField(
-                    value = voiceAlias,
-                    onValueChange = { voiceAlias = it },
-                    label = { Text("Voice alias (optional)") },
-                    placeholder = { Text("e.g. music, chat, অফিস") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
 
-                if (filteredApps.isEmpty()) {
-                    Text(
-                        text = "No installed apps found matching \"$searchQuery\".",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 12.dp)
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search WhatsApp, ChatGPT, Gemini, FB...") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear search")
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("connect_app_search_input")
+            )
+
+            OutlinedTextField(
+                value = voiceAlias,
+                onValueChange = { voiceAlias = it },
+                label = { Text("Voice alias (optional before tapping Connect)") },
+                placeholder = { Text("e.g. chat, ai, music, অফিস") },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = !showOnlyConnected,
+                    onClick = { showOnlyConnected = false },
+                    label = { Text("All (${installedApps.size})") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ElectricViolet,
+                        selectedLabelColor = Color.White,
+                        labelColor = NovaCyan
                     )
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 280.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(filteredApps, key = { it.packageName }) { appItem ->
-                            val existing = connectedByPackage[appItem.packageName]
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = NovaSurfaceGlass,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (existing != null) NovaCyan.copy(alpha = 0.6f) else NovaSurfaceBorder
-                                )
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                )
+                FilterChip(
+                    selected = showOnlyConnected,
+                    onClick = { showOnlyConnected = true },
+                    label = { Text("Connected (${connectedApps.size})") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ElectricViolet,
+                        selectedLabelColor = Color.White,
+                        labelColor = NovaCyan
+                    )
+                )
+            }
+
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when {
+                    isLoadingApps && installedApps.isEmpty() -> {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(color = NovaCyan)
+                            Text(
+                                text = "Loading all apps from your phone...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    filteredApps.isEmpty() -> {
+                        Text(
+                            text = if (showOnlyConnected && connectedApps.isEmpty()) {
+                                "No apps connected yet. Switch to All to connect your installed apps."
+                            } else {
+                                "No installed apps found matching \"$searchQuery\"."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(24.dp)
+                        )
+                    }
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(filteredApps, key = { it.packageName }) { appItem ->
+                                val existing = connectedByPackage[appItem.packageName]
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = NovaSurfaceGlass,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (existing != null) NovaCyan.copy(alpha = 0.65f) else NovaSurfaceBorder
+                                    )
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = appItem.appName,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        AppIconImage(
+                                            packageName = appItem.packageName,
+                                            appName = appItem.appName,
+                                            size = 44.dp,
+                                            cornerRadius = 11.dp
                                         )
-                                        Text(
-                                            text = existing?.alias?.takeIf { it.isNotBlank() }?.let { "Alias: $it" } ?: appItem.packageName,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    if (existing != null) {
-                                        OutlinedButton(
-                                            onClick = { onDisconnect(existing) }
-                                        ) {
-                                            Text("Remove")
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = appItem.appName,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = existing?.alias?.takeIf { it.isNotBlank() }?.let { "Voice alias: \"$it\"" }
+                                                    ?: appItem.packageName,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (existing != null) NovaCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
-                                    } else {
-                                        Button(
-                                            onClick = {
-                                                onConnect(appItem, voiceAlias.trim())
-                                                voiceAlias = ""
-                                            },
-                                            colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet)
-                                        ) {
-                                            Text("Connect")
+                                        if (existing != null) {
+                                            OutlinedButton(
+                                                onClick = { onDisconnect(existing) },
+                                                border = BorderStroke(1.dp, NovaError.copy(alpha = 0.7f)),
+                                                colors = ButtonDefaults.outlinedButtonColors(contentColor = NovaError),
+                                                modifier = Modifier.testTag("disconnect_app_${appItem.packageName}")
+                                            ) {
+                                                Text("Remove")
+                                            }
+                                        } else {
+                                            Button(
+                                                onClick = {
+                                                    onConnect(appItem, voiceAlias.trim())
+                                                    voiceAlias = ""
+                                                },
+                                                colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                                                modifier = Modifier.testTag("connect_app_${appItem.packageName}")
+                                            ) {
+                                                Text("Connect")
+                                            }
                                         }
                                     }
                                 }
@@ -869,16 +1001,19 @@ fun ConnectAppDialog(
                     }
                 }
             }
-        },
-        confirmButton = {
+
             Button(
                 onClick = onDismiss,
-                colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet)
+                colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .testTag("connect_app_done_button")
             ) {
                 Text("Done")
             }
         }
-    )
+    }
 }
 
 @Composable

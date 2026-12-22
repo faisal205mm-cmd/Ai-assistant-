@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -21,17 +22,17 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.GraphicEq
-import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -43,12 +44,15 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -66,7 +70,7 @@ import com.example.core.NovaConstants
 import com.example.core.configureAppCheck
 import com.example.domain.model.ToolType
 import com.example.ui.components.ConfirmationModal
-import com.example.ui.screens.ChatHistoryScreen
+import com.example.ui.screens.ChatHistoryDrawerSheet
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.MemoryScreen
 import com.example.ui.screens.SettingsScreen
@@ -89,7 +93,6 @@ private data class NavDestination(
 
 private val navDestinations = listOf(
     NavDestination(NovaConstants.ROUTE_HOME, R.string.nav_home, Icons.Filled.GraphicEq, Icons.Outlined.GraphicEq),
-    NavDestination(NovaConstants.ROUTE_HISTORY, R.string.nav_history, Icons.Filled.History, Icons.Outlined.History),
     NavDestination(NovaConstants.ROUTE_MEMORY, R.string.nav_memory, Icons.Filled.Psychology, Icons.Outlined.Psychology),
     NavDestination(NovaConstants.ROUTE_TOOLS, R.string.nav_tools, Icons.Filled.Build, Icons.Outlined.Build),
     NavDestination(NovaConstants.ROUTE_SETTINGS, R.string.nav_settings, Icons.Filled.Settings, Icons.Outlined.Settings)
@@ -138,6 +141,7 @@ private fun NovaAppRoot(
     val availableVoices by vm.availableVoices.collectAsStateWithLifecycle()
     val wakeWordActive by vm.wakeWordActive.collectAsStateWithLifecycle()
     val wakeWordStatus by vm.wakeWordStatus.collectAsStateWithLifecycle()
+    val voiceAgentActive by vm.voiceAgentActive.collectAsStateWithLifecycle()
     val hasCustomApiKey by vm.hasCustomApiKey.collectAsStateWithLifecycle()
     val customApiKeyMask by vm.customApiKeyMask.collectAsStateWithLifecycle()
     val isTestingApiKey by vm.isTestingApiKey.collectAsStateWithLifecycle()
@@ -221,6 +225,38 @@ private fun NovaAppRoot(
         }
     }
 
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val coroutineScope = rememberCoroutineScope()
+
+    BackHandler(enabled = drawerState.isOpen) {
+        coroutineScope.launch { drawerState.close() }
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = true,
+        scrimColor = Color.Black.copy(alpha = 0.65f),
+        drawerContent = {
+            ChatHistoryDrawerSheet(
+                conversations = conversations,
+                activeConversationId = activeConvId,
+                onSelectConversation = { id ->
+                    vm.selectConversation(id)
+                    coroutineScope.launch { drawerState.close() }
+                    navigateTo(NovaConstants.ROUTE_HOME)
+                },
+                onDeleteConversation = { vm.deleteConversation(it) },
+                onNewConversation = {
+                    vm.startNewConversation()
+                    coroutineScope.launch { drawerState.close() }
+                    navigateTo(NovaConstants.ROUTE_HOME)
+                },
+                onCloseDrawer = {
+                    coroutineScope.launch { drawerState.close() }
+                }
+            )
+        }
+    ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isExpanded = maxWidth >= 840.dp
 
@@ -301,9 +337,14 @@ private fun NovaAppRoot(
                                 messages = messages,
                                 audioLevel = audioLevel,
                                 wakeWordActive = wakeWordActive,
+                                voiceAgentActive = voiceAgentActive,
+                                autoSpeakReplies = settings.autoSpeakReplies,
                                 languageLabel = settings.languageMode.displayName,
                                 onMicClick = triggerVoiceCapture,
                                 onStopClick = { vm.interrupt() },
+                                onToggleAutoSpeak = { vm.toggleAutoSpeak() },
+                                onReplayMessage = { vm.replayMessage(it) },
+                                onOpenHistory = { coroutineScope.launch { drawerState.open() } },
                                 onSendText = { vm.sendUserMessage(it) },
                                 onNewChat = { vm.startNewConversation() },
                                 onQuickToolClick = { tool ->
@@ -312,22 +353,6 @@ private fun NovaAppRoot(
                                 },
                                 onAcceptMemory = { vm.acceptSuggestedMemory() },
                                 onDismissMemory = { vm.dismissSuggestedMemory() }
-                            )
-                        }
-
-                        composable(NovaConstants.ROUTE_HISTORY) {
-                            ChatHistoryScreen(
-                                conversations = conversations,
-                                activeConversationId = activeConvId,
-                                onSelectConversation = { id ->
-                                    vm.selectConversation(id)
-                                    navigateTo(NovaConstants.ROUTE_HOME)
-                                },
-                                onDeleteConversation = { vm.deleteConversation(it) },
-                                onNewConversation = {
-                                    vm.startNewConversation()
-                                    navigateTo(NovaConstants.ROUTE_HOME)
-                                }
                             )
                         }
 
@@ -365,6 +390,7 @@ private fun NovaAppRoot(
                                 onUpdateNote = { vm.updateNote(it) },
                                 onDeleteNote = { vm.deleteNote(it) },
                                 installedApps = uiState.installedApps,
+                                isLoadingApps = uiState.isLoadingApps,
                                 connectedApps = connectedApps,
                                 contactsGranted = contactsGranted,
                                 onRequestContactsPermission = { showContactsRationale = true },
@@ -420,6 +446,7 @@ private fun NovaAppRoot(
                 }
             }
         }
+    }
     }
 
     if (showMicRationale) {

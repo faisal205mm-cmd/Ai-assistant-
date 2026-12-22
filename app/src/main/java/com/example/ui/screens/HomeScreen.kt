@@ -33,10 +33,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Calculate
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.Psychology
@@ -45,6 +49,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledIconButton
@@ -102,9 +107,14 @@ fun HomeScreen(
     messages: List<ChatMessage>,
     audioLevel: Float,
     wakeWordActive: Boolean,
+    voiceAgentActive: Boolean = false,
+    autoSpeakReplies: Boolean = true,
     languageLabel: String,
     onMicClick: () -> Unit,
     onStopClick: () -> Unit,
+    onToggleAutoSpeak: () -> Unit = {},
+    onReplayMessage: (ChatMessage) -> Unit = {},
+    onOpenHistory: () -> Unit = {},
     onSendText: (String) -> Unit,
     onNewChat: () -> Unit,
     onQuickToolClick: (ToolType) -> Unit,
@@ -121,7 +131,8 @@ fun HomeScreen(
         }
     }
 
-    val isBusy = uiState.orbState == OrbState.LISTENING ||
+    val isBusy = voiceAgentActive ||
+        uiState.orbState == OrbState.LISTENING ||
         uiState.orbState == OrbState.THINKING ||
         uiState.orbState == OrbState.SPEAKING
 
@@ -160,28 +171,59 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text(
-                        text = "NOVA AI",
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Text(
-                        text = if (wakeWordActive) "$languageLabel · \"Hey Nova\" ON" else languageLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (wakeWordActive) NovaCyan else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    IconButton(
+                        onClick = onOpenHistory,
+                        modifier = Modifier.testTag("open_history_drawer_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Menu,
+                            contentDescription = "Open chat history",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = "NOVA AI",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Text(
+                            text = when {
+                                voiceAgentActive -> "Voice Agent ON · Hands-Free"
+                                wakeWordActive -> "$languageLabel · \"Hey Nova\" ON"
+                                else -> languageLabel
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (voiceAgentActive || wakeWordActive) NovaCyan else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
 
-                IconButton(
-                    onClick = onNewChat,
-                    modifier = Modifier.testTag("new_chat_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AddComment,
-                        contentDescription = "New conversation",
-                        tint = MaterialTheme.colorScheme.onSurface
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onToggleAutoSpeak,
+                        modifier = Modifier.testTag("toggle_voice_reply_button")
+                    ) {
+                        Icon(
+                            imageVector = if (autoSpeakReplies) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                            contentDescription = if (autoSpeakReplies) "Voice replies ON — tap to mute" else "Voice replies muted — tap to turn on",
+                            tint = if (autoSpeakReplies) NovaCyan else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(
+                        onClick = onNewChat,
+                        modifier = Modifier.testTag("new_chat_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AddComment,
+                            contentDescription = "New conversation",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
             }
 
@@ -212,8 +254,8 @@ fun HomeScreen(
                         Spacer(modifier = Modifier.height(6.dp))
 
                         StatusPill(
-                            text = uiState.orbState.name,
-                            dotColor = statusDotColor
+                            text = if (voiceAgentActive) "VOICE AGENT · ${uiState.orbState.name}" else uiState.orbState.name,
+                            dotColor = if (voiceAgentActive) NovaCyan else statusDotColor
                         )
 
                         Spacer(modifier = Modifier.height(6.dp))
@@ -228,6 +270,39 @@ fun HomeScreen(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
+
+                        AnimatedVisibility(
+                            visible = voiceAgentActive,
+                            enter = fadeIn(),
+                            exit = fadeOut()
+                        ) {
+                            AssistChip(
+                                onClick = onStopClick,
+                                label = {
+                                    Text(
+                                        "Continuous mode active · Say \"Stop\" or tap to end",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.GraphicEq,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = NovaCyan
+                                    )
+                                },
+                                shape = RoundedCornerShape(50),
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = NovaCyan.copy(alpha = 0.14f),
+                                    labelColor = NovaCyan
+                                ),
+                                border = BorderStroke(1.dp, NovaCyan.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .padding(top = 8.dp)
+                                    .testTag("end_voice_agent_chip")
+                            )
+                        }
 
                         AnimatedVisibility(
                             visible = uiState.errorMessage != null,
@@ -317,6 +392,7 @@ fun HomeScreen(
                 items(messages, key = { it.id }) { msg ->
                     TranscriptBubble(
                         message = msg,
+                        onReplay = { onReplayMessage(msg) },
                         onOpenSource = { url ->
                             runCatching {
                                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
@@ -337,6 +413,7 @@ fun HomeScreen(
                                 toolName = uiState.activeToolBanner,
                                 sources = uiState.lastSources
                             ),
+                            onReplay = {},
                             onOpenSource = { url ->
                                 runCatching {
                                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
@@ -484,6 +561,7 @@ private fun QuickToolChip(
 @Composable
 private fun TranscriptBubble(
     message: ChatMessage,
+    onReplay: () -> Unit,
     onOpenSource: (String) -> Unit
 ) {
     val isUser = message.role == "user"
@@ -508,21 +586,45 @@ private fun TranscriptBubble(
             Column(modifier = Modifier.padding(14.dp)) {
                 if (!isUser) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(NovaCyan)
-                        )
-                        Text(
-                            text = if (!message.toolName.isNullOrBlank()) "NOVA · ${message.toolName.replace('_', ' ').uppercase()}" else "NOVA AI",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = NovaCyan,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(NovaCyan)
+                            )
+                            Text(
+                                text = if (!message.toolName.isNullOrBlank()) "NOVA · ${message.toolName.replace('_', ' ').uppercase()}" else "NOVA AI",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NovaCyan,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        if (message.id > 0) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .clickable { onReplay() }
+                                    .testTag("replay_message_${message.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                                    contentDescription = "Listen to reply",
+                                    tint = NovaCyan,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                 }

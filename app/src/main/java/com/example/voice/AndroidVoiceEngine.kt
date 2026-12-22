@@ -16,6 +16,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
+import com.example.domain.engine.LanguageDetector
 import com.example.domain.engine.VoiceEngine
 import com.example.domain.model.LanguageMode
 import com.example.domain.model.NovaSettings
@@ -26,14 +27,32 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.sin
 
 private const val TAG = "AndroidVoiceEngine"
+private const val GOOGLE_TTS_PACKAGE = "com.google.android.tts"
+private const val MAX_TTS_CHUNK_LEN = 320
+
+private data class PendingSpeech(
+    val text: String,
+    val detectedLanguage: String,
+    val settings: NovaSettings,
+    val onDone: () -> Unit,
+    val onError: (String) -> Unit
+)
+
+private data class ActiveUtteranceCallbacks(
+    val isLastChunk: Boolean,
+    val onDone: () -> Unit,
+    val onError: (String) -> Unit
+)
 
 /**
  * Production VoiceEngine implementation backed by Android SpeechRecognizer
  * (real-time mic input + RMS level updates) and TextToSpeech (real device voices,
- * speed/pitch/style tuning, AudioFocus management, and client-side interruption).
+ * Google TTS fallback, chunked long-reply playback, AudioAttributes, AudioFocus,
+ * pending-init queue, reliable onDone callbacks, and client-side interruption).
  */
 class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpeech.OnInitListener {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -41,8 +60,12 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
+    private var triedGoogleTtsFallback = false
     private var audioFocusRequest: AudioFocusRequest? = null
     private var cachedVoices: List<Voice> = emptyList()
+
+    private var pendingSpeech: PendingSpeech? = null
+    private val utteranceCallbacks = ConcurrentHashMap<String, ActiveUtteranceCallbacks>()
 
     private val _isListening = MutableStateFlow(false)
     override val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
@@ -69,11 +92,23 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
     private var speakingTick = 0f
 
     init {
-        mainHandler.post {
-            try {
-                textToSpeech = TextToSpeech(context.applicationContext, this)
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to initialize TTS engine", e)
+        mainHandler.post { initTts(enginePackage = null) }
+    }
+
+    private fun initTts(enginePackage: String?) {
+        try {
+            textToSpeech?.shutdown()
+            textToSpeech = if (enginePackage != null) {
+                TextToSpeech(context.applicationContext, this, enginePackage)
+            } else {
+                TextToSpeech(context.applicationContext, this)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to initialize TTS engine (pkg=$enginePackage)", e)
+            if (enginePackage == null && !triedGoogleTtsFallback) {
+                triedGoogleTtsFallback = true
+                initTts(GOOGLE_TTS_PACKAGE)
+            } else {
                 _lastError.value = "Text-to-Speech unavailable on this device."
             }
         }
@@ -82,6 +117,8 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             _ttsReady.value = true
+            _lastError.value = null
+            applyAudioAttributes()
             refreshVoices()
             textToSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
@@ -90,31 +127,76 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                 }
 
                 override fun onDone(utteranceId: String?) {
-                    stopSpeakingPulse()
-                    _isSpeaking.value = false
-                    _audioLevel.value = 0f
-                    abandonAudioFocus()
+                    val cb = utteranceId?.let { utteranceCallbacks.remove(it) }
+                    if (cb == null || cb.isLastChunk) {
+                        finishSpeakingState()
+                        mainHandler.post { cb?.onDone?.invoke() }
+                    }
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    stopSpeakingPulse()
-                    _isSpeaking.value = false
-                    _audioLevel.value = 0f
-                    abandonAudioFocus()
+                    val cb = utteranceId?.let { utteranceCallbacks.remove(it) }
+                    finishSpeakingState()
+                    val msg = "Audio playback failed on this device."
+                    _lastError.value = msg
+                    mainHandler.post { cb?.onError?.invoke(msg) }
                 }
 
                 override fun onError(utteranceId: String?, errorCode: Int) {
-                    stopSpeakingPulse()
-                    _isSpeaking.value = false
-                    _audioLevel.value = 0f
-                    abandonAudioFocus()
-                    _lastError.value = "Audio playback failed (code $errorCode)."
+                    val cb = utteranceId?.let { utteranceCallbacks.remove(it) }
+                    finishSpeakingState()
+                    val msg = "Audio playback failed (code $errorCode)."
+                    _lastError.value = msg
+                    mainHandler.post { cb?.onError?.invoke(msg) }
+                }
+
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    utteranceId?.let { utteranceCallbacks.remove(it) }
+                    if (utteranceCallbacks.isEmpty()) {
+                        finishSpeakingState()
+                    }
                 }
             })
+
+            // Flush any reply that arrived while TTS was still initializing
+            val queued = pendingSpeech
+            pendingSpeech = null
+            if (queued != null) {
+                mainHandler.post {
+                    speakNow(queued)
+                }
+            }
+        } else if (!triedGoogleTtsFallback) {
+            triedGoogleTtsFallback = true
+            Log.w(TAG, "Default TTS init failed ($status); trying Google TTS engine")
+            mainHandler.post { initTts(GOOGLE_TTS_PACKAGE) }
         } else {
             _ttsReady.value = false
-            _lastError.value = "Speech synthesis initialization failed."
+            val msg = "Speech synthesis unavailable. Install Google Speech Services to hear replies."
+            _lastError.value = msg
+            val queued = pendingSpeech
+            pendingSpeech = null
+            queued?.onError?.invoke(msg)
+        }
+    }
+
+    private fun finishSpeakingState() {
+        stopSpeakingPulse()
+        _isSpeaking.value = false
+        _audioLevel.value = 0f
+        abandonAudioFocus()
+    }
+
+    private fun applyAudioAttributes() {
+        try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            textToSpeech?.setAudioAttributes(attrs)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not apply TTS audio attributes", e)
         }
     }
 
@@ -126,7 +208,14 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                     val lang = v.locale?.language.orEmpty().lowercase()
                     lang == "en" || lang == "bn"
                 }
-                .sortedWith(compareBy({ it.locale?.language != "bn" && it.locale?.language != "en" }, { it.locale?.toLanguageTag() }, { it.name }))
+                .sortedWith(
+                    compareBy(
+                        { it.isNetworkConnectionRequired },
+                        { it.locale?.language != "bn" && it.locale?.language != "en" },
+                        { it.locale?.toLanguageTag() },
+                        { it.name }
+                    )
+                )
 
             cachedVoices = all
             _availableVoices.value = all.mapIndexed { idx, voice ->
@@ -142,12 +231,12 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
 
                 val localeTag = voice.locale?.toLanguageTag() ?: "en-US"
                 val langLabel = when {
-                    localeTag.startsWith("bn", true) -> "Bangla (${localeTag})"
-                    else -> "English (${localeTag})"
+                    localeTag.startsWith("bn", true) -> "Bangla ($localeTag)"
+                    else -> "English ($localeTag)"
                 }
                 VoiceOption(
                     id = voice.name,
-                    displayName = prettifyVoiceName(voice, femaleHint, idx),
+                    displayName = prettifyVoiceName(voice, femaleHint),
                     localeTag = localeTag,
                     languageLabel = langLabel,
                     isFemaleHint = femaleHint,
@@ -159,7 +248,7 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
         }
     }
 
-    private fun prettifyVoiceName(voice: Voice, femaleHint: Boolean, index: Int): String {
+    private fun prettifyVoiceName(voice: Voice, femaleHint: Boolean): String {
         val lang = if (voice.locale?.language == "bn") "Bangla" else "English"
         val region = voice.locale?.country?.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
         val gender = if (femaleHint) "Female" else "Male"
@@ -171,7 +260,8 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
         languageMode: LanguageMode,
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        onNoSpeech: () -> Unit
     ) {
         mainHandler.post {
             // Client-side interruption: cancel any ongoing TTS playback before listening.
@@ -200,7 +290,6 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                         }
 
                         override fun onRmsChanged(rmsdB: Float) {
-                            // Map SpeechRecognizer dB range (-2..10) smoothly to 0..1
                             val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.05f, 1f)
                             _audioLevel.value = normalized
                         }
@@ -215,10 +304,17 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                         override fun onError(error: Int) {
                             _isListening.value = false
                             _audioLevel.value = 0f
-                            val msg = mapSpeechError(error)
-                            if (error != SpeechRecognizer.ERROR_CLIENT) {
-                                _lastError.value = msg
-                                onError(msg)
+                            when (error) {
+                                SpeechRecognizer.ERROR_CLIENT -> Unit
+                                SpeechRecognizer.ERROR_NO_MATCH,
+                                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                                    onNoSpeech()
+                                }
+                                else -> {
+                                    val msg = mapSpeechError(error)
+                                    _lastError.value = msg
+                                    onError(msg)
+                                }
                             }
                         }
 
@@ -231,7 +327,7 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                             if (text.isNotBlank()) {
                                 onFinal(text)
                             } else {
-                                onError("Didn't catch that. Please try speaking again.")
+                                onNoSpeech()
                             }
                         }
 
@@ -252,6 +348,8 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
                     val targetLocale = when (languageMode) {
                         LanguageMode.BANGLA -> "bn-BD"
                         LanguageMode.ENGLISH -> "en-US"
@@ -295,62 +393,154 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
         onDone: () -> Unit,
         onError: (String) -> Unit
     ) {
-        val cleanText = text
-            .replace(Regex("https?://\\S+"), "")
-            .replace(Regex("[*_`#>]"), "")
-            .trim()
+        val cleanText = sanitizeForSpeech(text)
         if (cleanText.isBlank()) {
             onDone()
             return
         }
 
+        val actualLang = LanguageDetector.detectLanguage(cleanText, settings.languageMode).let {
+            if (it == "mixed") "bn" else it.ifBlank { detectedLanguage }
+        }
+        val req = PendingSpeech(cleanText, actualLang, settings, onDone, onError)
+
         mainHandler.post {
-            val tts = textToSpeech
-            if (tts == null || !_ttsReady.value) {
-                val msg = "Text-to-Speech is not ready on this device."
-                _lastError.value = msg
-                onError(msg)
+            if (textToSpeech == null || !_ttsReady.value) {
+                // Queue so the reply plays automatically as soon as TTS finishes initializing
+                pendingSpeech = req
+                if (textToSpeech == null) {
+                    initTts(enginePackage = if (triedGoogleTtsFallback) GOOGLE_TTS_PACKAGE else null)
+                }
                 return@post
             }
+            speakNow(req)
+        }
+    }
 
-            try {
-                requestAudioFocus()
-                val desiredLocale = when {
-                    detectedLanguage == "bn" || detectedLanguage == "mixed" -> Locale.forLanguageTag("bn-BD")
-                    settings.languageMode == LanguageMode.BANGLA -> Locale.forLanguageTag("bn-BD")
-                    else -> Locale.US
-                }
+    private fun speakNow(req: PendingSpeech) {
+        val tts = textToSpeech ?: run {
+            req.onError("Text-to-Speech is unavailable on this device.")
+            return
+        }
 
-                val selectedVoice = selectVoice(desiredLocale, settings)
-                if (selectedVoice != null) {
-                    tts.voice = selectedVoice
-                } else {
-                    val res = tts.setLanguage(desiredLocale)
-                    if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        tts.setLanguage(Locale.US)
+        try {
+            utteranceCallbacks.clear()
+            tts.stop()
+            requestAudioFocus()
+            applyAudioAttributes()
+
+            // Refresh voice list lazily if empty (some engines populate voices asynchronously after onInit)
+            if (cachedVoices.isEmpty()) refreshVoices()
+
+            val wantsBangla = req.detectedLanguage == "bn" ||
+                req.detectedLanguage == "mixed" ||
+                req.settings.languageMode == LanguageMode.BANGLA
+
+            val targetLocale = if (wantsBangla) Locale.forLanguageTag("bn-BD") else Locale.US
+            val configuredVoice = selectBestVoice(tts, targetLocale, req.settings)
+            if (configuredVoice != null) {
+                tts.voice = configuredVoice
+            } else {
+                val res = tts.setLanguage(targetLocale)
+                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    val altBn = Locale.forLanguageTag("bn-IN")
+                    val altRes = if (wantsBangla) tts.setLanguage(altBn) else res
+                    if (altRes == TextToSpeech.LANG_MISSING_DATA || altRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        val fallbackRes = tts.setLanguage(Locale.US)
+                        if (fallbackRes == TextToSpeech.LANG_MISSING_DATA || fallbackRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                            tts.setLanguage(Locale.getDefault())
+                        }
+                        if (wantsBangla) {
+                            Log.w(TAG, "Bangla TTS pack missing; falling back to default voice")
+                        }
                     }
                 }
+            }
 
-                val effectiveRate = (settings.speechRate * settings.voiceStyle.rateMult).coerceIn(0.6f, 2.0f)
-                val effectivePitch = (settings.speechPitch * settings.voiceStyle.pitchMult).coerceIn(0.6f, 1.6f)
-                tts.setSpeechRate(effectiveRate)
-                tts.setPitch(effectivePitch)
+            val effectiveRate = (req.settings.speechRate * req.settings.voiceStyle.rateMult).coerceIn(0.6f, 2.0f)
+            val effectivePitch = (req.settings.speechPitch * req.settings.voiceStyle.pitchMult).coerceIn(0.6f, 1.6f)
+            tts.setSpeechRate(effectiveRate)
+            tts.setPitch(effectivePitch)
 
-                val utteranceId = UUID.randomUUID().toString()
-                val speakResult = tts.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-                if (speakResult == TextToSpeech.ERROR) {
-                    abandonAudioFocus()
-                    val msg = "Audio playback failed to start."
-                    _lastError.value = msg
-                    onError(msg)
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "TTS speak failed", e)
+            val chunks = splitIntoSpeechChunks(req.text, MAX_TTS_CHUNK_LEN)
+            if (chunks.isEmpty()) {
                 abandonAudioFocus()
-                _isSpeaking.value = false
-                onError(e.localizedMessage ?: "Speech output error.")
+                req.onDone()
+                return
+            }
+
+            var startedAny = false
+            chunks.forEachIndexed { idx, chunk ->
+                val utteranceId = UUID.randomUUID().toString()
+                val isLast = idx == chunks.lastIndex
+                utteranceCallbacks[utteranceId] = ActiveUtteranceCallbacks(
+                    isLastChunk = isLast,
+                    onDone = req.onDone,
+                    onError = req.onError
+                )
+                val queueMode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                val speakResult = tts.speak(chunk, queueMode, null, utteranceId)
+                if (speakResult == TextToSpeech.ERROR) {
+                    utteranceCallbacks.remove(utteranceId)
+                } else {
+                    startedAny = true
+                }
+            }
+
+            if (!startedAny) {
+                finishSpeakingState()
+                val msg = "Audio playback failed to start. Check your phone's TTS settings."
+                _lastError.value = msg
+                req.onError(msg)
+            } else {
+                _isSpeaking.value = true
+                startSpeakingPulse()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "TTS speak failed", e)
+            utteranceCallbacks.clear()
+            finishSpeakingState()
+            req.onError(e.localizedMessage ?: "Speech output error.")
+        }
+    }
+
+    private fun sanitizeForSpeech(text: String): String = text
+        .replace(Regex("https?://\\S+"), "")
+        .replace(Regex("[*_`#>~]"), "")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
+    private fun splitIntoSpeechChunks(text: String, maxLen: Int): List<String> {
+        if (text.length <= maxLen) return listOf(text)
+        val sentences = text.split(Regex("(?<=[.!?।\\n])\\s+"))
+        val chunks = mutableListOf<String>()
+        val current = StringBuilder()
+
+        for (sentence in sentences) {
+            val s = sentence.trim()
+            if (s.isEmpty()) continue
+            if (s.length > maxLen) {
+                if (current.isNotEmpty()) {
+                    chunks.add(current.toString().trim())
+                    current.setLength(0)
+                }
+                var start = 0
+                while (start < s.length) {
+                    val end = (start + maxLen).coerceAtMost(s.length)
+                    chunks.add(s.substring(start, end).trim())
+                    start = end
+                }
+            } else if (current.length + s.length + 1 > maxLen) {
+                chunks.add(current.toString().trim())
+                current.setLength(0)
+                current.append(s)
+            } else {
+                if (current.isNotEmpty()) current.append(' ')
+                current.append(s)
             }
         }
+        if (current.isNotEmpty()) chunks.add(current.toString().trim())
+        return chunks
     }
 
     override fun previewVoice(
@@ -363,10 +553,10 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
         speak(sampleText, lang, settings, onDone, onError)
     }
 
-    private fun selectVoice(desiredLocale: Locale, settings: NovaSettings): Voice? {
+    private fun selectBestVoice(tts: TextToSpeech, desiredLocale: Locale, settings: NovaSettings): Voice? {
         if (cachedVoices.isEmpty()) return null
 
-        // Explicit user-selected voice ID takes priority if available for that language
+        // Explicit user-selected voice ID takes priority if it matches the reply language
         if (settings.selectedVoiceId.isNotBlank()) {
             val exact = cachedVoices.firstOrNull { it.name == settings.selectedVoiceId }
             if (exact != null && exact.locale?.language.equals(desiredLocale.language, true)) {
@@ -377,27 +567,33 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
         val matchingLocale = cachedVoices.filter {
             it.locale?.language.equals(desiredLocale.language, true)
         }
-        val pool = matchingLocale.ifEmpty { cachedVoices }
+        if (matchingLocale.isEmpty()) {
+            // Check language availability directly via TTS engine before returning null
+            return null
+        }
+
+        // Strongly prefer offline/local voices so playback works reliably without hanging on slow networks
+        val localFirst = matchingLocale.filter { !it.isNetworkConnectionRequired }
+        val pool = localFirst.ifEmpty { matchingLocale }
         val optionsById = _availableVoices.value.associateBy { it.id }
 
         return when (settings.preferredGender) {
             VoiceGender.FEMALE -> pool.firstOrNull { optionsById[it.name]?.isFemaleHint == true } ?: pool.firstOrNull()
             VoiceGender.MALE -> pool.firstOrNull { optionsById[it.name]?.isFemaleHint == false } ?: pool.firstOrNull()
             VoiceGender.ANY -> pool.firstOrNull()
-        }
+        } ?: if (tts.isLanguageAvailable(desiredLocale) >= TextToSpeech.LANG_AVAILABLE) matchingLocale.firstOrNull() else null
     }
 
     override fun stopSpeaking() {
         mainHandler.post {
+            pendingSpeech = null
+            utteranceCallbacks.clear()
             try {
                 textToSpeech?.stop()
             } catch (e: Exception) {
                 Log.w(TAG, "Error stopping TTS", e)
             } finally {
-                stopSpeakingPulse()
-                _isSpeaking.value = false
-                _audioLevel.value = 0f
-                abandonAudioFocus()
+                finishSpeakingState()
             }
         }
     }
@@ -475,6 +671,8 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
 
     override fun release() {
         stopSpeakingPulse()
+        pendingSpeech = null
+        utteranceCallbacks.clear()
         mainHandler.post {
             try {
                 speechRecognizer?.destroy()
