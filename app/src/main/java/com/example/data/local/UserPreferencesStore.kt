@@ -26,6 +26,8 @@ class UserPreferencesStore(private val context: Context) {
         val VOICE_ID = stringPreferencesKey("selected_voice_id")
         val PREFERRED_GENDER = stringPreferencesKey("preferred_gender")
         val VOICE_STYLE = stringPreferencesKey("voice_style")
+        val NEURAL_VOICE_ENABLED = booleanPreferencesKey("neural_voice_enabled")
+        val NEURAL_VOICE_NAME = stringPreferencesKey("neural_voice_name")
         val SPEECH_RATE = floatPreferencesKey("speech_rate")
         val SPEECH_PITCH = floatPreferencesKey("speech_pitch")
         val AUTO_SPEAK = booleanPreferencesKey("auto_speak_replies")
@@ -51,6 +53,8 @@ class UserPreferencesStore(private val context: Context) {
                 voiceStyle = VoiceStyle.entries.firstOrNull {
                     it.key == prefs[Keys.VOICE_STYLE]
                 } ?: VoiceStyle.NATURAL,
+                neuralVoiceEnabled = prefs[Keys.NEURAL_VOICE_ENABLED] ?: true,
+                neuralVoiceName = prefs[Keys.NEURAL_VOICE_NAME] ?: "Aoede",
                 speechRate = (prefs[Keys.SPEECH_RATE] ?: 1.0f).coerceIn(0.6f, 1.8f),
                 speechPitch = (prefs[Keys.SPEECH_PITCH] ?: 1.0f).coerceIn(0.7f, 1.4f),
                 autoSpeakReplies = prefs[Keys.AUTO_SPEAK] ?: true,
@@ -68,6 +72,8 @@ class UserPreferencesStore(private val context: Context) {
                 selectedVoiceId = prefs[Keys.VOICE_ID].orEmpty(),
                 preferredGender = VoiceGender.entries.firstOrNull { it.key == prefs[Keys.PREFERRED_GENDER] } ?: VoiceGender.FEMALE,
                 voiceStyle = VoiceStyle.entries.firstOrNull { it.key == prefs[Keys.VOICE_STYLE] } ?: VoiceStyle.NATURAL,
+                neuralVoiceEnabled = prefs[Keys.NEURAL_VOICE_ENABLED] ?: true,
+                neuralVoiceName = prefs[Keys.NEURAL_VOICE_NAME] ?: "Aoede",
                 speechRate = prefs[Keys.SPEECH_RATE] ?: 1.0f,
                 speechPitch = prefs[Keys.SPEECH_PITCH] ?: 1.0f,
                 autoSpeakReplies = prefs[Keys.AUTO_SPEAK] ?: true,
@@ -81,6 +87,8 @@ class UserPreferencesStore(private val context: Context) {
             prefs[Keys.VOICE_ID] = updated.selectedVoiceId
             prefs[Keys.PREFERRED_GENDER] = updated.preferredGender.key
             prefs[Keys.VOICE_STYLE] = updated.voiceStyle.key
+            prefs[Keys.NEURAL_VOICE_ENABLED] = updated.neuralVoiceEnabled
+            prefs[Keys.NEURAL_VOICE_NAME] = updated.neuralVoiceName
             prefs[Keys.SPEECH_RATE] = updated.speechRate.coerceIn(0.6f, 1.8f)
             prefs[Keys.SPEECH_PITCH] = updated.speechPitch.coerceIn(0.7f, 1.4f)
             prefs[Keys.AUTO_SPEAK] = updated.autoSpeakReplies

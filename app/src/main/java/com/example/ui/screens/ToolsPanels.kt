@@ -658,10 +658,12 @@ fun QuickAppActionCard(
 fun AppLauncherPanel(
     apps: List<LaunchableApp>,
     connectedApps: List<ConnectedApp>,
+    eventCounts: Map<String, Int> = emptyMap(),
     onRefresh: () -> Unit,
     onLaunch: (LaunchableApp) -> Unit,
     onConnect: (LaunchableApp, String) -> Unit,
-    onDisconnect: (ConnectedApp) -> Unit
+    onDisconnect: (ConnectedApp) -> Unit,
+    onInspectConnectedApp: (ConnectedApp) -> Unit = {}
 ) {
     var filter by rememberSaveable { mutableStateOf("") }
     val connectedPackages = remember(connectedApps) { connectedApps.map { it.packageName }.toSet() }
@@ -672,15 +674,16 @@ fun AppLauncherPanel(
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (connectedApps.isNotEmpty()) {
             Text(
-                text = "CONNECTED APPS (${connectedApps.size})",
+                text = "CONNECTED APPS (${connectedApps.size}) · TAP TO VIEW DATA",
                 style = MaterialTheme.typography.labelMedium,
                 color = NovaCyan
             )
             connectedApps.forEach { connected ->
+                val count = eventCounts[connected.packageName] ?: 0
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
                     borderColor = NovaCyan.copy(alpha = 0.45f),
-                    onClick = { onLaunch(LaunchableApp(connected.appName, connected.packageName)) }
+                    onClick = { onInspectConnectedApp(connected) }
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -694,7 +697,8 @@ fun AppLauncherPanel(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(connected.appName, style = MaterialTheme.typography.titleMedium, color = NovaCyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            val subtitle = if (connected.alias.isNotBlank()) "Voice alias: \"${connected.alias}\"" else connected.packageName
+                            val countLabel = if (count > 0) " · $count saved item(s)" else " · Tap to access data"
+                            val subtitle = if (connected.alias.isNotBlank()) "Alias: \"${connected.alias}\"$countLabel" else "${connected.packageName}$countLabel"
                             Text(
                                 text = subtitle,
                                 style = MaterialTheme.typography.labelMedium,
@@ -703,10 +707,12 @@ fun AppLauncherPanel(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        IconButton(onClick = { onLaunch(LaunchableApp(connected.appName, connected.packageName)) }) {
+                            Icon(Icons.Default.Launch, contentDescription = "Open ${connected.appName}", tint = NovaCyan)
+                        }
                         IconButton(onClick = { onDisconnect(connected) }) {
                             Icon(Icons.Default.DeleteOutline, contentDescription = "Disconnect ${connected.appName}", tint = NovaError)
                         }
-                        Icon(Icons.Default.Launch, contentDescription = "Open ${connected.appName}", tint = NovaCyan)
                     }
                 }
             }
@@ -775,6 +781,7 @@ fun ConnectAppDialog(
     onRefresh: () -> Unit,
     onConnect: (LaunchableApp, String) -> Unit,
     onDisconnect: (ConnectedApp) -> Unit,
+    onInspectConnectedApp: (ConnectedApp) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -974,13 +981,27 @@ fun ConnectAppDialog(
                                             )
                                         }
                                         if (existing != null) {
-                                            OutlinedButton(
-                                                onClick = { onDisconnect(existing) },
-                                                border = BorderStroke(1.dp, NovaError.copy(alpha = 0.7f)),
-                                                colors = ButtonDefaults.outlinedButtonColors(contentColor = NovaError),
-                                                modifier = Modifier.testTag("disconnect_app_${appItem.packageName}")
-                                            ) {
-                                                Text("Remove")
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        onDismiss()
+                                                        onInspectConnectedApp(existing)
+                                                    },
+                                                    border = BorderStroke(1.dp, NovaCyan.copy(alpha = 0.7f)),
+                                                    modifier = Modifier.testTag("view_data_${appItem.packageName}")
+                                                ) {
+                                                    Text("Data", color = NovaCyan)
+                                                }
+                                                IconButton(
+                                                    onClick = { onDisconnect(existing) },
+                                                    modifier = Modifier.testTag("disconnect_app_${appItem.packageName}")
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.DeleteOutline,
+                                                        contentDescription = "Remove ${appItem.appName}",
+                                                        tint = NovaError
+                                                    )
+                                                }
                                             }
                                         } else {
                                             Button(

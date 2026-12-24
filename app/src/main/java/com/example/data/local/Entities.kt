@@ -6,6 +6,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.ConnectedApp
+import com.example.domain.model.ConnectedAppEvent
 import com.example.domain.model.MemoryItem
 import com.example.domain.model.NoteItem
 import com.example.domain.model.ReminderItem
@@ -42,7 +43,8 @@ data class MessageEntity(
     val detectedLanguage: String = "en",
     val toolName: String? = null,
     val sourcesJson: String = "[]",
-    val isError: Boolean = false
+    val isError: Boolean = false,
+    val imagePath: String? = null
 )
 
 @Entity(tableName = "memories")
@@ -114,7 +116,8 @@ fun MessageEntity.toDomain() = ChatMessage(
     detectedLanguage = detectedLanguage,
     toolName = toolName,
     sources = SourceJsonCodec.decode(sourcesJson),
-    isError = isError
+    isError = isError,
+    imagePath = imagePath
 )
 
 fun MemoryEntity.toDomain() = MemoryItem(
@@ -149,9 +152,35 @@ fun ReminderEntity.toDomain() = ReminderItem(
     createdAt = createdAt
 )
 
+@Entity(
+    tableName = "connected_app_events",
+    indices = [Index("packageName"), Index("timestamp")]
+)
+data class ConnectedAppEventEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val packageName: String,
+    val appName: String,
+    val source: String, // "notification", "shared", "manual"
+    val title: String,
+    val content: String,
+    val timestamp: Long = System.currentTimeMillis(),
+    val notificationKey: String? = null
+)
+
 fun ConnectedAppEntity.toDomain() = ConnectedApp(
     packageName = packageName,
     appName = appName,
     alias = alias,
     connectedAt = connectedAt
+)
+
+fun ConnectedAppEventEntity.toDomain() = ConnectedAppEvent(
+    id = id,
+    packageName = packageName,
+    appName = appName,
+    source = source,
+    title = title,
+    content = content,
+    timestamp = timestamp,
+    notificationKey = notificationKey
 )

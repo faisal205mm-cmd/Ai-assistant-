@@ -1,9 +1,12 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.speech.tts.TextToSpeech
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -65,10 +68,17 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.compose.rememberNavController
 import com.example.core.NovaConstants
 import com.example.core.configureAppCheck
 import com.example.domain.model.ToolType
+import com.example.tools.ConnectedAppMetadataReader
+import com.example.tools.ConnectedAppNotificationService
+import com.example.tools.OpenAiImageGenerator
 import com.example.ui.components.ConfirmationModal
 import com.example.ui.screens.ChatHistoryDrawerSheet
 import com.example.ui.screens.HomeScreen
@@ -108,22 +118,53 @@ class MainActivity : ComponentActivity() {
         // STEP 2: Enable Edge-to-Edge layout
         enableEdgeToEdge()
 
+        val sharedPayload = extractSharedPayload(intent)
+        val sharedImagePayload = extractSharedImagePayload(intent)
         setContent {
             NovaTheme {
                 NovaAppRoot(
-                    launchedFromWakeWord = intent?.getBooleanExtra("from_wakeword", false) == true
+                    launchedFromWakeWord = intent?.getBooleanExtra("from_wakeword", false) == true,
+                    initialSharedPayload = sharedPayload,
+                    initialSharedImage = sharedImagePayload
                 )
             }
         }
+    }
+
+    private fun extractSharedPayload(src: Intent?): Triple<String, String, String?>? {
+        if (src?.action != Intent.ACTION_SEND) return null
+        if (src.type?.startsWith("image/") == true) return null
+        val text = src.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+        if (text.isBlank()) return null
+        val subject = src.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
+        val refPkg = referrer?.host?.takeIf { it.isNotBlank() && it != packageName }
+        return Triple(subject, text, refPkg)
+    }
+
+    private fun extractSharedImagePayload(src: Intent?): Triple<Uri, String, String?>? {
+        if (src?.action != Intent.ACTION_SEND) return null
+        if (src.type?.startsWith("image/") != true) return null
+        val uri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            src.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            src.getParcelableExtra(Intent.EXTRA_STREAM)
+        } ?: return null
+        val caption = src.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+        val refPkg = referrer?.host?.takeIf { it.isNotBlank() && it != packageName }
+        return Triple(uri, caption, refPkg)
     }
 }
 
 @Composable
 private fun NovaAppRoot(
     launchedFromWakeWord: Boolean,
+    initialSharedPayload: Triple<String, String, String?>? = null,
+    initialSharedImage: Triple<Uri, String, String?>? = null,
     vm: NovaViewModel = viewModel()
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route ?: NovaConstants.ROUTE_HOME
@@ -137,8 +178,11 @@ private fun NovaAppRoot(
     val notes by vm.notes.collectAsStateWithLifecycle()
     val reminders by vm.reminders.collectAsStateWithLifecycle()
     val connectedApps by vm.connectedApps.collectAsStateWithLifecycle()
+    val connectedAppEvents by vm.connectedAppEvents.collectAsStateWithLifecycle()
     val audioLevel by vm.audioLevel.collectAsStateWithLifecycle()
     val availableVoices by vm.availableVoices.collectAsStateWithLifecycle()
+    val activeTtsEngineName by vm.activeTtsEngineName.collectAsStateWithLifecycle()
+    val hasBanglaVoice by vm.hasBanglaVoice.collectAsStateWithLifecycle()
     val wakeWordActive by vm.wakeWordActive.collectAsStateWithLifecycle()
     val wakeWordStatus by vm.wakeWordStatus.collectAsStateWithLifecycle()
     val voiceAgentActive by vm.voiceAgentActive.collectAsStateWithLifecycle()
@@ -146,6 +190,37 @@ private fun NovaAppRoot(
     val customApiKeyMask by vm.customApiKeyMask.collectAsStateWithLifecycle()
     val isTestingApiKey by vm.isTestingApiKey.collectAsStateWithLifecycle()
     val apiKeyFeedback by vm.apiKeyFeedback.collectAsStateWithLifecycle()
+
+    var notificationAccessEnabled by remember {
+        mutableStateOf(ConnectedAppNotificationService.isAccessEnabled(context))
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationAccessEnabled = ConnectedAppNotificationService.isAccessEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(initialSharedPayload) {
+        initialSharedPayload?.let { (subject, text, refPkg) ->
+            vm.importSharedContent(subject, text, refPkg)
+        }
+    }
+
+    LaunchedEffect(initialSharedImage) {
+        initialSharedImage?.let { (uri, caption, refPkg) ->
+            val copiedPath = OpenAiImageGenerator.copyIncomingImageToInternal(context, uri)
+            if (copiedPath != null) {
+                vm.importSharedImage(copiedPath, caption, refPkg)
+            } else {
+                vm.showToast("Could not read the shared image.")
+            }
+        }
+    }
 
     var selectedTool by remember { mutableStateOf(ToolType.WEB_SEARCH) }
     var showMicRationale by remember { mutableStateOf(false) }
@@ -392,6 +467,29 @@ private fun NovaAppRoot(
                                 installedApps = uiState.installedApps,
                                 isLoadingApps = uiState.isLoadingApps,
                                 connectedApps = connectedApps,
+                                connectedAppEvents = connectedAppEvents,
+                                notificationAccessEnabled = notificationAccessEnabled,
+                                onOpenNotificationSettings = {
+                                    if (!ConnectedAppNotificationService.openNotificationAccessSettings(context)) {
+                                        vm.showToast("Open Android Settings → Notification access → NOVA AI.")
+                                    }
+                                },
+                                onOpenAppInfo = { pkg ->
+                                    ConnectedAppMetadataReader.openAppInfoSettings(context, pkg)
+                                },
+                                onAddManualAppEntry = { target, title, body ->
+                                    vm.addConnectedAppEntry(target, "manual", title, body)
+                                },
+                                onDeleteAppEvent = { id -> vm.deleteConnectedAppEvent(id) },
+                                onClearAppEvents = { pkg, name -> vm.clearConnectedAppEvents(pkg, name) },
+                                onAskNovaAboutApp = { target, events ->
+                                    vm.askNovaAboutConnectedApp(target, events)
+                                    navigateTo(NovaConstants.ROUTE_HOME)
+                                },
+                                onRunSmartCommand = { cmd ->
+                                    vm.sendUserMessage(cmd)
+                                    navigateTo(NovaConstants.ROUTE_HOME)
+                                },
                                 contactsGranted = contactsGranted,
                                 onRequestContactsPermission = { showContactsRationale = true },
                                 onRunAppAction = { action, contact, msg, appName, cb ->
@@ -425,6 +523,20 @@ private fun NovaAppRoot(
                                 onUpdateSettings = { vm.updateSettings(it) },
                                 onPreviewVoice = { vm.previewCurrentVoice() },
                                 onRefreshVoices = { vm.refreshVoices() },
+                                activeEngineName = activeTtsEngineName,
+                                hasBanglaVoice = hasBanglaVoice,
+                                onDownloadVoicePack = {
+                                    try {
+                                        val installIntent = Intent(android.speech.tts.TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA)
+                                        context.startActivity(installIntent)
+                                    } catch (_: Exception) {
+                                        try {
+                                            context.startActivity(Intent("com.android.settings.TTS_SETTINGS"))
+                                        } catch (_: Exception) {
+                                            vm.showToast("Open Android Settings → Text-to-Speech to download Bangla HD voices.")
+                                        }
+                                    }
+                                },
                                 onToggleWakeWord = { enable ->
                                     if (enable && !micGranted) {
                                         showMicRationale = true

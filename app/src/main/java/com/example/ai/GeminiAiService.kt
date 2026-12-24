@@ -34,10 +34,10 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "GeminiAiService"
-private const val PRIMARY_MODEL = "gemini-4-hydrogen"
-private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val PRIMARY_MODEL = "gemini-3.5-flash-lite"
+private const val FALLBACK_MODEL = "gemini-4-hydrogen"
+private const val PRIMARY_TIMEOUT_MS = 12_000L
+private const val FALLBACK_TIMEOUT_MS = 22_000L
 private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
@@ -72,11 +72,11 @@ data class PlannedAssistantTurn(
 )
 
 /**
- * Bilingual Gemini AI service powered by Firebase AI Logic (`Firebase.ai`) and App Check by default.
+ * Fast bilingual Gemini AI service powered by Firebase AI Logic (`Firebase.ai`) and App Check by default.
  * When the user explicitly saves their own Gemini API key in Settings, requests route directly
  * through the Gemini REST API using the `x-goog-api-key` header (never in URLs or logs).
- * Uses `gemini-4-hydrogen` (ThinkingLevel.LOW) paired with split-timeout failover to
- * `gemini-3.5-flash-lite` (ThinkingLevel.MINIMAL).
+ * Uses `gemini-3.5-flash-lite` (ThinkingLevel.MINIMAL) as the primary low-latency model with
+ * failover to `gemini-4-hydrogen` (ThinkingLevel.LOW).
  */
 class GeminiAiService(
     private val customApiKeyProvider: () -> String? = { null }
@@ -84,39 +84,47 @@ class GeminiAiService(
     // Intentionally configured without logging interceptors so x-goog-api-key is never logged.
     private val restClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(22, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
             .build()
     }
 
     private val plannerSystemPrompt: String by lazy {
         """
         $systemPrompt
-        Classify English, Bangla (বাংলা), and Banglish voice requests into a tool JSON object with keys:
-        toolId (one of: none, web_search, reminder, calculator, notes, app_launcher, app_action, device_settings),
-        toolTitle, toolQuery, toolTime, actionType (whatsapp_message, whatsapp_call, phone_call, sms, email, google_search, youtube_search, maps, share_text, or empty),
+        Output ONLY a JSON object with keys:
+        toolId (none, web_search, reminder, calculator, notes, app_launcher, app_action, device_settings, device_assistant),
+        toolTitle, toolQuery, toolTime,
+        actionType (whatsapp_message, whatsapp_call, phone_call, sms, email, google_search, youtube_search, youtube_best_video, notebooklm_overview, chatgpt_image, maps, share_text, set_alarm, show_alarms, set_timer, flashlight_on, flashlight_off, calendar_event, open_assistant, or ""),
         contactName, messageBody, appName, directReply, suggestedMemory, requiresConfirmation (boolean).
+        Always understand colloquial Bangladeshi/West-Bengal Bangla (বাংলা), Banglish, and English voice transcripts even with minor speech-to-text errors.
         Examples:
-        - WhatsApp call (e.g. "WhatsApp e Rahim ke call dao", "Call Mom on WhatsApp") -> toolId="app_action", actionType="whatsapp_call", contactName=<name/number>
-        - WhatsApp SMS/msg (e.g. "WhatsApp e Karim ke msg dao ami aschi") -> toolId="app_action", actionType="whatsapp_message", contactName=<name/number>, messageBody=<text>
-        - Phone call (e.g. "Rahim ke call koro", "Call 017...") -> toolId="app_action", actionType="phone_call", contactName=<name/number>
-        - Phone SMS (e.g. "Rahim ke SMS pathao hello") -> toolId="app_action", actionType="sms", contactName=<name/number>, messageBody=<text>
-        - YouTube search/video (e.g. "YouTube e Bangla natok video khuje dao", "Play lofi on YouTube") -> toolId="app_action", actionType="youtube_search", messageBody=<topic>, requiresConfirmation=false
-        - Google search (e.g. "Google e gold price search koro", "গুগলে সার্চ করো...") -> toolId="app_action", actionType="google_search", messageBody=<query>, requiresConfirmation=false
-        - Quick fact lookup inside chat -> toolId="web_search", toolQuery=<query>
-        - Reminders, calculator, notes, opening apps, device settings -> corresponding toolId.
-        Return valid JSON only.
+        - "WhatsApp e Rahim ke call dao" / "হোয়াটসঅ্যাপে রহিমকে কল দাও" -> toolId="app_action", actionType="whatsapp_call", contactName=<name>
+        - "WhatsApp e Karim ke msg dao ami aschi" / "হোয়াটসঅ্যাপে করিমকে মেসেজ দাও আমি আসছি" -> toolId="app_action", actionType="whatsapp_message", contactName=<name>, messageBody=<text>
+        - "Rahim ke call koro" / "রহিমকে ফোন দাও" -> toolId="app_action", actionType="phone_call", contactName=<name>
+        - "YouTube e Bangla natok video" / "ইউটিউবে নাটক দেখাও" -> toolId="app_action", actionType="youtube_search", messageBody=<topic>, requiresConfirmation=false
+        - "YouTube e Python sikhar best video konta" / "ইউটিউবে সেরা পাইথন ভিডিও কোনটা" -> toolId="app_action", actionType="youtube_best_video", messageBody=<topic>, requiresConfirmation=false
+        - "NotebookLM diye ei video er audio overview banao" / "নোটবুক এলএম দিয়ে অডিও ওভারভিউ" -> toolId="app_action", actionType="notebooklm_overview", messageBody=<topic or url>, requiresConfirmation=false
+        - "ChatGPT diye ekti biraler chobi banao" / "চ্যাটজিপিটি দিয়ে একটি বিড়ালের ছবি জেনারেট করো" -> toolId="app_action", actionType="chatgpt_image", appName="ChatGPT", messageBody=<image description>, requiresConfirmation=false
+        - "ChatGPT e ei prosno ta jiggesh koro" -> toolId="app_action", actionType="share_text", appName="ChatGPT", messageBody=<prompt>, requiresConfirmation=false
+        - "Google e gold price search" / "গুগলে সোনার দাম খোঁজো" -> toolId="app_action", actionType="google_search", messageBody=<query>, requiresConfirmation=false
+        - "Sokal 7 tay alarm dao" / "সকাল ৭টায় অ্যালার্ম সেট করো" -> toolId="device_assistant", actionType="set_alarm", toolTime=<time>, requiresConfirmation=false
+        - "5 minute timer dao" / "১০ মিনিটের টাইমার দাও" -> toolId="device_assistant", actionType="set_timer", toolTime=<duration>, requiresConfirmation=false
+        - "Torch on koro" / "টর্চ বন্ধ করো" -> toolId="device_assistant", actionType="flashlight_on" or "flashlight_off", requiresConfirmation=false
+        - "Hey Google open koro" / "গুগল অ্যাসিস্ট্যান্ট চালু করো" -> toolId="device_assistant", actionType="open_assistant", requiresConfirmation=false
+        - "ফেসবুক খোলো" / "open ChatGPT" / "জেমিনি ওপেন করো" -> toolId="app_launcher", toolQuery=<app name>, appName=<app name>
+        - "ওয়াইফাই সেটিংস খোলো" / "open bluetooth" -> toolId="device_settings", toolQuery=<wifi|bluetooth|display|sound|battery|notifications>
+        - For normal questions (toolId="none"), ALWAYS fill directReply immediately with a crisp 1-3 sentence spoken answer in the user's language so no second call is needed.
         """.trimIndent()
     }
 
     private val systemPrompt = """
-        You are NOVA AI, a calm, intelligent, concise bilingual personal voice assistant on Android.
-        You fluently understand and respond in Bangla (বাংলা), English, and natural Bangla-English code-switching.
-        Always match the user's language (or the preferred language setting if specified).
-        Keep spoken answers crisp, helpful, natural, and free of raw markdown symbols.
-        Never claim to have accessed private data, device sensors, or the internet unless a tool result is explicitly provided to you.
-        Never invent passwords, URLs, or facts; clearly distinguish tool-fetched facts from your explanation.
+        You are NOVA AI, a fast, natural bilingual Android voice assistant.
+        You understand Bangladeshi/West-Bengal Bangla (বাংলা), Banglish, and English fluently — including noisy voice-to-text transcripts.
+        Always reply in the user's language (if they speak Bangla or Banglish, reply in natural Bangla).
+        Keep replies short, crisp, spoken-friendly (1-3 sentences unless asked for detail), and free of markdown symbols.
+        Never invent passwords, URLs, or facts; distinguish tool results from your explanation.
     """.trimIndent()
 
     private val plannerSchema = Schema.obj(
@@ -130,16 +138,17 @@ class GeminiAiService(
                     "notes",
                     "app_launcher",
                     "app_action",
-                    "device_settings"
+                    "device_settings",
+                    "device_assistant"
                 ),
-                description = "Which local/web tool should execute. Use 'app_action' to call, SMS, WhatsApp message/call, email, map search, YouTube search, or share text into a connected app."
+                description = "Which local/web tool should execute. Use 'device_assistant' for system Clock alarms/timers, flashlight toggle, calendar events, or opening Google Assistant."
             ),
             "toolTitle" to Schema.string(description = "Short title for reminder or note, or empty string."),
             "toolQuery" to Schema.string(description = "Search query, math expression, note body, app name, or settings target (wifi, bluetooth, display, sound, battery, notifications)."),
             "toolTime" to Schema.string(description = "Natural-language time/date expression for reminders in English or Bangla, or empty string."),
-            "actionType" to Schema.string(description = "For app_action: one of whatsapp_message, whatsapp_call, phone_call, sms, email, google_search, youtube_search, maps, share_text. Otherwise empty string."),
+            "actionType" to Schema.string(description = "For app_action: whatsapp_message, whatsapp_call, phone_call, sms, email, google_search, youtube_search, youtube_best_video, notebooklm_overview, chatgpt_image, maps, share_text. For device_assistant: set_alarm, show_alarms, set_timer, flashlight_on, flashlight_off, calendar_event, open_assistant. Otherwise empty string."),
             "contactName" to Schema.string(description = "For app_action: saved contact name, phone number, or email address. Otherwise empty string."),
-            "messageBody" to Schema.string(description = "For app_action: message text to pre-fill in WhatsApp/SMS/email/share or search topic/query for Google/YouTube/Maps. Otherwise empty string."),
+            "messageBody" to Schema.string(description = "For app_action: message text to pre-fill in WhatsApp/SMS/email/share, search topic/query for Google/YouTube/Maps, image description for ChatGPT image generation, or video URL/topic for NotebookLM Audio Overview. Otherwise empty string."),
             "appName" to Schema.string(description = "For app_action or app_launcher: target connected app name (e.g. WhatsApp, YouTube, Google, Telegram, Maps). Otherwise empty string."),
             "directReply" to Schema.string(description = "Natural spoken reply when toolId is 'none', or a brief status line if executing a tool."),
             "suggestedMemory" to Schema.string(description = "Non-sensitive user preference worth offering to save to long-term memory, or empty string. NEVER include passwords, PINs, OTPs, cards, or secrets."),
@@ -152,6 +161,7 @@ class GeminiAiService(
             modelName = modelName,
             systemInstruction = content { text(systemPrompt) },
             generationConfig = generationConfig {
+                maxOutputTokens = 1024
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
                 }
@@ -162,36 +172,23 @@ class GeminiAiService(
         Firebase.ai.generativeModel(
             modelName = modelName,
             systemInstruction = content {
-                text(
-                    """
-                    $systemPrompt
-                    Classify English, Bangla (বাংলা), and Banglish voice requests into a tool JSON:
-                    - WhatsApp call (e.g. "WhatsApp e Rahim ke call dao", "Call Mom on WhatsApp") -> toolId="app_action", actionType="whatsapp_call", contactName=<name/number>
-                    - WhatsApp SMS/msg (e.g. "WhatsApp e Karim ke msg dao ami aschi") -> toolId="app_action", actionType="whatsapp_message", contactName=<name/number>, messageBody=<text>
-                    - Phone call (e.g. "Rahim ke call koro", "Call 017...") -> toolId="app_action", actionType="phone_call", contactName=<name/number>
-                    - Phone SMS (e.g. "Rahim ke SMS pathao hello") -> toolId="app_action", actionType="sms", contactName=<name/number>, messageBody=<text>
-                    - YouTube search/video (e.g. "YouTube e Bangla natok video khuje dao", "Play lofi on YouTube") -> toolId="app_action", actionType="youtube_search", messageBody=<topic>, requiresConfirmation=false
-                    - Google search (e.g. "Google e gold price search koro", "গুগলে সার্চ করো...") -> toolId="app_action", actionType="google_search", messageBody=<query>, requiresConfirmation=false
-                    - Quick fact lookup inside chat -> toolId="web_search", toolQuery=<query>
-                    - Reminders, calculator, notes, opening apps, device settings -> corresponding toolId.
-                    """.trimIndent()
-                )
+                text(plannerSystemPrompt)
             },
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = plannerSchema
-                maxOutputTokens = 4096
+                maxOutputTokens = 1024
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
                 }
             }
         )
 
-    private val primaryChatModel by lazy { createChatModel(PRIMARY_MODEL, ThinkingLevel.LOW) }
-    private val fallbackChatModel by lazy { createChatModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL) }
+    private val primaryChatModel by lazy { createChatModel(PRIMARY_MODEL, ThinkingLevel.MINIMAL) }
+    private val fallbackChatModel by lazy { createChatModel(FALLBACK_MODEL, ThinkingLevel.LOW) }
 
-    private val primaryPlannerModel by lazy { createPlannerModel(PRIMARY_MODEL, ThinkingLevel.LOW) }
-    private val fallbackPlannerModel by lazy { createPlannerModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL) }
+    private val primaryPlannerModel by lazy { createPlannerModel(PRIMARY_MODEL, ThinkingLevel.MINIMAL) }
+    private val fallbackPlannerModel by lazy { createPlannerModel(FALLBACK_MODEL, ThinkingLevel.LOW) }
 
     private fun activeCustomApiKey(): String? = customApiKeyProvider()?.trim()?.takeIf { it.isNotEmpty() }
 
@@ -416,12 +413,12 @@ class GeminiAiService(
                 memories.forEach { append("- [${it.category}] ${it.content}\n") }
             }
             if (recentHistory.isNotEmpty()) {
-                append("Recent conversation context:\n")
-                recentHistory.takeLast(8).forEach { msg ->
-                    append("${msg.role.uppercase()}: ${msg.content.take(260)}\n")
+                append("Recent context:\n")
+                recentHistory.takeLast(6).forEach { msg ->
+                    append("${msg.role.uppercase()}: ${msg.content.take(200)}\n")
                 }
             }
-            append("\nCurrent user message: $userMessage")
+            append("\nUser: $userMessage")
         }
 
         val customKey = activeCustomApiKey()
@@ -431,7 +428,7 @@ class GeminiAiService(
                 systemInstructionText = plannerSystemPrompt,
                 contents = buildRestContents(emptyList(), contextBlock),
                 jsonMode = true,
-                maxOutputTokens = 4096
+                maxOutputTokens = 1024
             ).second
         } else {
             runWithFallback(primaryPlannerModel, fallbackPlannerModel) { model ->
@@ -488,7 +485,18 @@ class GeminiAiService(
             append("User asked: $userMessage\n\n")
             append("Executed tool: $toolName\n")
             append("Tool output / facts:\n$toolFacts\n\n")
-            append("Give a concise, natural spoken response summarizing the factual tool result in the user's language. Clearly separate fetched facts from any extra explanation.")
+            when {
+                toolFacts.contains("BEST PICK (#1):") ->
+                    append("Clearly announce the #1 best YouTube video title, channel, views, and duration in natural spoken Bangla/English (2-3 short sentences, no raw URLs). Tell the user the clickable video links are right below.")
+                toolFacts.contains("NotebookLM Audio Overview request") ->
+                    append("Give an engaging, crisp podcast-style Audio Overview (4-6 spoken sentences in Bangla/English, no markdown or URLs) explaining the key takeaways of the video/topic, AND briefly confirm the NotebookLM app handoff status.")
+                toolFacts.contains("ChatGPT image generation succeeded.") ->
+                    append("Confirm cheerfully in 1-2 short spoken sentences in the user's language that the ChatGPT image has been generated and is now visible right in the chat bubble with Save and Share options.")
+                toolFacts.contains("ChatGPT image generation request") ->
+                    append("Explain clearly and honestly in 2-3 short spoken sentences in the user's language what happened (prompt sent/copied to ChatGPT app, tap Share -> NOVA AI after generating to display it here, or add OPENAI_API_KEY in AI Studio Secrets for automatic in-chat image generation).")
+                else ->
+                    append("Give a concise, natural spoken response summarizing the factual tool result in the user's language. Clearly separate fetched facts from any extra explanation.")
+            }
         }
 
         val customKey = activeCustomApiKey()
@@ -496,9 +504,9 @@ class GeminiAiService(
             val reply = executeRestWithFallback(
                 apiKey = customKey,
                 systemInstructionText = systemPrompt,
-                contents = buildRestContents(recentHistory.takeLast(8), prompt),
+                contents = buildRestContents(recentHistory.takeLast(6), prompt),
                 jsonMode = false,
-                maxOutputTokens = 2048
+                maxOutputTokens = 1024
             ).second
             if (reply.isNotBlank()) onChunk(reply)
             return reply
@@ -546,9 +554,9 @@ class GeminiAiService(
             val reply = executeRestWithFallback(
                 apiKey = customKey,
                 systemInstructionText = systemPrompt,
-                contents = buildRestContents(recentHistory.takeLast(10), prompt),
+                contents = buildRestContents(recentHistory.takeLast(6), prompt),
                 jsonMode = false,
-                maxOutputTokens = 2048
+                maxOutputTokens = 1024
             ).second
             if (reply.isNotBlank()) onChunk(reply)
             return reply

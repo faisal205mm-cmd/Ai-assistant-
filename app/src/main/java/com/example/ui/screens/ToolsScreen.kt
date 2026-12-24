@@ -18,8 +18,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Launch
+import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -36,7 +39,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Alignment
 import com.example.domain.model.ConnectedApp
+import com.example.domain.model.ConnectedAppEvent
 import com.example.domain.model.LaunchableApp
 import com.example.domain.model.NoteItem
 import com.example.domain.model.ReminderItem
@@ -48,6 +54,7 @@ import com.example.ui.components.AppIconImage
 import com.example.ui.components.SectionHeader
 import com.example.ui.theme.ElectricViolet
 import com.example.ui.theme.NovaCyan
+import com.example.ui.theme.NovaErrorSoft
 import com.example.ui.theme.NovaSurfaceBorder
 import com.example.ui.theme.NovaSurfaceGlass
 
@@ -74,6 +81,15 @@ fun ToolsScreen(
     installedApps: List<LaunchableApp>,
     isLoadingApps: Boolean = false,
     connectedApps: List<ConnectedApp>,
+    connectedAppEvents: List<ConnectedAppEvent> = emptyList(),
+    notificationAccessEnabled: Boolean = false,
+    onOpenNotificationSettings: () -> Unit = {},
+    onOpenAppInfo: (String) -> Unit = {},
+    onAddManualAppEntry: (ConnectedApp, String, String) -> Unit = { _, _, _ -> },
+    onDeleteAppEvent: (Long) -> Unit = {},
+    onClearAppEvents: (String, String) -> Unit = { _, _ -> },
+    onAskNovaAboutApp: (ConnectedApp, List<ConnectedAppEvent>) -> Unit = { _, _ -> },
+    onRunSmartCommand: (String) -> Unit = {},
     contactsGranted: Boolean,
     onRequestContactsPermission: () -> Unit,
     onRunAppAction: (String, String, String, String, (String, Boolean) -> Unit) -> Unit,
@@ -85,6 +101,10 @@ fun ToolsScreen(
     onOpenSetting: (SettingShortcut) -> Unit
 ) {
     var showConnectDialog by remember { mutableStateOf(false) }
+    var inspectingApp by remember { mutableStateOf<ConnectedApp?>(null) }
+    val eventCounts = remember(connectedAppEvents) {
+        connectedAppEvents.groupingBy { it.packageName }.eachCount()
+    }
 
     Column(
         modifier = Modifier
@@ -120,7 +140,7 @@ fun ToolsScreen(
             }
         )
 
-        // Quick-launch strip for user-connected mobile apps
+        // Connected apps Data Hub strip — tap any chip to inspect its live data & actions
         if (connectedApps.isNotEmpty()) {
             Row(
                 modifier = Modifier
@@ -129,9 +149,12 @@ fun ToolsScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 connectedApps.forEach { app ->
+                    val count = eventCounts[app.packageName] ?: 0
+                    val baseLabel = app.alias.ifBlank { app.appName }
+                    val label = if (count > 0) "$baseLabel ($count)" else baseLabel
                     AssistChip(
-                        onClick = { onLaunchApp(LaunchableApp(app.appName, app.packageName)) },
-                        label = { Text(app.alias.ifBlank { app.appName }, style = MaterialTheme.typography.labelLarge) },
+                        onClick = { inspectingApp = app },
+                        label = { Text(label, style = MaterialTheme.typography.labelLarge) },
                         leadingIcon = {
                             AppIconImage(
                                 packageName = app.packageName,
@@ -145,8 +168,45 @@ fun ToolsScreen(
                             containerColor = NovaSurfaceGlass,
                             labelColor = MaterialTheme.colorScheme.onSurface
                         ),
-                        border = BorderStroke(1.dp, NovaCyan.copy(alpha = 0.45f))
+                        border = BorderStroke(1.dp, NovaCyan.copy(alpha = 0.45f)),
+                        modifier = Modifier.testTag("connected_chip_${app.packageName}")
                     )
+                }
+            }
+
+            if (!notificationAccessEnabled) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = NovaSurfaceGlass,
+                    border = BorderStroke(1.dp, NovaErrorSoft.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.NotificationsOff,
+                            contentDescription = null,
+                            tint = NovaErrorSoft,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Enable Notification Access to read live alerts from connected apps.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = onOpenNotificationSettings,
+                            colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet)
+                        ) {
+                            Text("Enable")
+                        }
+                    }
                 }
             }
         }
@@ -192,10 +252,12 @@ fun ToolsScreen(
                 AppLauncherPanel(
                     apps = installedApps,
                     connectedApps = connectedApps,
+                    eventCounts = eventCounts,
                     onRefresh = onRefreshApps,
                     onLaunch = onLaunchApp,
                     onConnect = onConnectApp,
-                    onDisconnect = onDisconnectApp
+                    onDisconnect = onDisconnectApp,
+                    onInspectConnectedApp = { inspectingApp = it }
                 )
             }
             ToolType.DEVICE_SETTINGS -> DeviceSettingsPanel(settingShortcuts, onOpenSetting)
@@ -212,7 +274,29 @@ fun ToolsScreen(
             onRefresh = onRefreshApps,
             onConnect = onConnectApp,
             onDisconnect = onDisconnectApp,
+            onInspectConnectedApp = { inspectingApp = it },
             onDismiss = { showConnectDialog = false }
+        )
+    }
+
+    inspectingApp?.let { target ->
+        val appEvents = remember(connectedAppEvents, target.packageName) {
+            connectedAppEvents.filter { it.packageName == target.packageName }
+        }
+        ConnectedAppDataSheet(
+            app = target,
+            events = appEvents,
+            notificationAccessEnabled = notificationAccessEnabled,
+            onOpenNotificationSettings = onOpenNotificationSettings,
+            onLaunchApp = onLaunchApp,
+            onOpenAppInfo = onOpenAppInfo,
+            onDisconnect = onDisconnectApp,
+            onAddManualEntry = onAddManualAppEntry,
+            onDeleteEvent = onDeleteAppEvent,
+            onClearEvents = { pkg -> onClearAppEvents(pkg, target.appName) },
+            onAskNovaAboutApp = onAskNovaAboutApp,
+            onRunSmartCommand = onRunSmartCommand,
+            onDismiss = { inspectingApp = null }
         )
     }
 }

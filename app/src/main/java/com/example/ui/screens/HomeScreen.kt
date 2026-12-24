@@ -1,11 +1,13 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -39,6 +41,7 @@ import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Calculate
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
@@ -46,6 +49,7 @@ import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -66,6 +70,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -73,13 +79,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import android.widget.Toast
+import com.example.tools.OpenAiImageGenerator
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.OrbState
 import com.example.domain.model.SourceLink
@@ -637,6 +651,14 @@ private fun TranscriptBubble(
                     color = MaterialTheme.colorScheme.onSurface
                 )
 
+                if (!message.imagePath.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    GeneratedChatImageCard(
+                        imagePath = message.imagePath,
+                        caption = message.content
+                    )
+                }
+
                 if (message.sources.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
@@ -649,6 +671,75 @@ private fun TranscriptBubble(
                         SourceLinkRow(source, onOpenSource)
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GeneratedChatImageCard(
+    imagePath: String,
+    caption: String
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = imagePath) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { BitmapFactory.decodeFile(imagePath)?.asImageBitmap() }.getOrNull()
+        }
+    }
+
+    bitmap?.let { bmp ->
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Image(
+                bitmap = bmp,
+                contentDescription = caption.take(100).ifBlank { "Generated image" },
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(260.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable {
+                        OpenAiImageGenerator.shareImage(context, imagePath, caption)
+                    }
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AssistChip(
+                    onClick = {
+                        scope.launch {
+                            OpenAiImageGenerator.saveToGallery(context, imagePath, "NOVA_ChatGPT").fold(
+                                onSuccess = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() },
+                                onFailure = { e -> Toast.makeText(context, e.message ?: "Save failed", Toast.LENGTH_SHORT).show() }
+                            )
+                        }
+                    },
+                    label = { Text("Save") },
+                    leadingIcon = {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp), tint = NovaCyan)
+                    },
+                    shape = RoundedCornerShape(50),
+                    colors = AssistChipDefaults.assistChipColors(containerColor = NovaSurfaceGlass, labelColor = NovaCyan),
+                    border = BorderStroke(1.dp, NovaCyan.copy(alpha = 0.45f)),
+                    modifier = Modifier.testTag("save_generated_image_chip")
+                )
+                AssistChip(
+                    onClick = {
+                        OpenAiImageGenerator.shareImage(context, imagePath, caption).onFailure { e ->
+                            Toast.makeText(context, e.message ?: "Share failed", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    label = { Text("Share") },
+                    leadingIcon = {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp), tint = NovaCyan)
+                    },
+                    shape = RoundedCornerShape(50),
+                    colors = AssistChipDefaults.assistChipColors(containerColor = NovaSurfaceGlass, labelColor = NovaCyan),
+                    border = BorderStroke(1.dp, NovaCyan.copy(alpha = 0.45f)),
+                    modifier = Modifier.testTag("share_generated_image_chip")
+                )
             }
         }
     }

@@ -17,14 +17,23 @@ import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
 import com.example.domain.engine.LanguageDetector
+import com.example.domain.engine.SpeechMatchSelector
+import com.example.domain.engine.SpeechTextProcessor
 import com.example.domain.engine.VoiceEngine
 import com.example.domain.model.LanguageMode
 import com.example.domain.model.NovaSettings
 import com.example.domain.model.VoiceGender
 import com.example.domain.model.VoiceOption
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -32,7 +41,8 @@ import kotlin.math.sin
 
 private const val TAG = "AndroidVoiceEngine"
 private const val GOOGLE_TTS_PACKAGE = "com.google.android.tts"
-private const val MAX_TTS_CHUNK_LEN = 320
+private const val MAX_TTS_CHUNK_LEN = 260
+private const val INTER_CHUNK_PAUSE_MS = 110L
 
 private data class PendingSpeech(
     val text: String,
@@ -60,9 +70,15 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
-    private var triedGoogleTtsFallback = false
+    private var currentTtsPackage: String? = null
+    private var triedGoogleTts = false
+    private var triedDefaultTts = false
     private var audioFocusRequest: AudioFocusRequest? = null
     private var cachedVoices: List<Voice> = emptyList()
+
+    private val neuralTts = GeminiNeuralTtsEngine()
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var neuralSpeakJob: Job? = null
 
     private var pendingSpeech: PendingSpeech? = null
     private val utteranceCallbacks = ConcurrentHashMap<String, ActiveUtteranceCallbacks>()
@@ -85,6 +101,12 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
     private val _ttsReady = MutableStateFlow(false)
     override val ttsReady: StateFlow<Boolean> = _ttsReady.asStateFlow()
 
+    private val _activeEngineName = MutableStateFlow("Initializing...")
+    override val activeEngineName: StateFlow<String> = _activeEngineName.asStateFlow()
+
+    private val _hasBanglaVoice = MutableStateFlow(false)
+    override val hasBanglaVoice: StateFlow<Boolean> = _hasBanglaVoice.asStateFlow()
+
     private val _lastError = MutableStateFlow<String?>(null)
     override val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
@@ -92,10 +114,30 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
     private var speakingTick = 0f
 
     init {
-        mainHandler.post { initTts(enginePackage = null) }
+        mainHandler.post { initPreferredTts() }
+    }
+
+    private fun isGoogleTtsInstalled(): Boolean = try {
+        context.packageManager.getPackageInfo(GOOGLE_TTS_PACKAGE, 0)
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun initPreferredTts() {
+        // Google Speech Services provides significantly clearer Bangla & English neural voices
+        // compared to most OEM vendor TTS engines.
+        if (isGoogleTtsInstalled()) {
+            triedGoogleTts = true
+            initTts(GOOGLE_TTS_PACKAGE)
+        } else {
+            triedDefaultTts = true
+            initTts(null)
+        }
     }
 
     private fun initTts(enginePackage: String?) {
+        currentTtsPackage = enginePackage
         try {
             textToSpeech?.shutdown()
             textToSpeech = if (enginePackage != null) {
@@ -105,11 +147,28 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to initialize TTS engine (pkg=$enginePackage)", e)
-            if (enginePackage == null && !triedGoogleTtsFallback) {
-                triedGoogleTtsFallback = true
+            handleTtsInitFailure()
+        }
+    }
+
+    private fun handleTtsInitFailure() {
+        when {
+            !triedGoogleTts && isGoogleTtsInstalled() -> {
+                triedGoogleTts = true
                 initTts(GOOGLE_TTS_PACKAGE)
-            } else {
-                _lastError.value = "Text-to-Speech unavailable on this device."
+            }
+            !triedDefaultTts -> {
+                triedDefaultTts = true
+                initTts(null)
+            }
+            else -> {
+                _ttsReady.value = false
+                _activeEngineName.value = "Unavailable"
+                val msg = "Speech synthesis unavailable. Install Google Speech Services to hear replies."
+                _lastError.value = msg
+                val queued = pendingSpeech
+                pendingSpeech = null
+                queued?.onError?.invoke(msg)
             }
         }
     }
@@ -118,6 +177,7 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
         if (status == TextToSpeech.SUCCESS) {
             _ttsReady.value = true
             _lastError.value = null
+            _activeEngineName.value = resolveEngineDisplayName()
             applyAudioAttributes()
             refreshVoices()
             textToSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -128,7 +188,7 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
 
                 override fun onDone(utteranceId: String?) {
                     val cb = utteranceId?.let { utteranceCallbacks.remove(it) }
-                    if (cb == null || cb.isLastChunk) {
+                    if (cb?.isLastChunk == true || utteranceCallbacks.isEmpty()) {
                         finishSpeakingState()
                         mainHandler.post { cb?.onDone?.invoke() }
                     }
@@ -163,21 +223,21 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
             val queued = pendingSpeech
             pendingSpeech = null
             if (queued != null) {
-                mainHandler.post {
-                    speakNow(queued)
-                }
+                mainHandler.post { speakNow(queued) }
             }
-        } else if (!triedGoogleTtsFallback) {
-            triedGoogleTtsFallback = true
-            Log.w(TAG, "Default TTS init failed ($status); trying Google TTS engine")
-            mainHandler.post { initTts(GOOGLE_TTS_PACKAGE) }
         } else {
-            _ttsReady.value = false
-            val msg = "Speech synthesis unavailable. Install Google Speech Services to hear replies."
-            _lastError.value = msg
-            val queued = pendingSpeech
-            pendingSpeech = null
-            queued?.onError?.invoke(msg)
+            Log.w(TAG, "TTS init failed (status=$status, pkg=$currentTtsPackage); attempting fallback")
+            mainHandler.post { handleTtsInitFailure() }
+        }
+    }
+
+    private fun resolveEngineDisplayName(): String {
+        val activePkg = currentTtsPackage ?: textToSpeech?.defaultEngine.orEmpty()
+        return when {
+            activePkg == GOOGLE_TTS_PACKAGE -> "Google Speech Services"
+            activePkg.contains("samsung", ignoreCase = true) -> "Samsung TTS"
+            activePkg.isNotBlank() -> activePkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+            else -> "System Default TTS"
         }
     }
 
@@ -209,38 +269,36 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                     lang == "en" || lang == "bn"
                 }
                 .sortedWith(
-                    compareBy(
-                        { it.isNetworkConnectionRequired },
-                        { it.locale?.language != "bn" && it.locale?.language != "en" },
-                        { it.locale?.toLanguageTag() },
-                        { it.name }
-                    )
+                    compareBy<Voice> { localeRank(it.locale) }
+                        .thenByDescending { it.quality }
+                        .thenBy { it.isNetworkConnectionRequired }
+                        .thenBy { it.latency }
+                        .thenBy { it.name }
                 )
 
             cachedVoices = all
-            _availableVoices.value = all.mapIndexed { idx, voice ->
-                val nameLower = voice.name.lowercase()
-                val femaleHint = nameLower.contains("female") ||
-                    nameLower.contains("sfg") ||
-                    nameLower.contains("tpf") ||
-                    nameLower.contains("iol") ||
-                    nameLower.contains("iom") ||
-                    nameLower.contains("bn-bd-x-ban") ||
-                    nameLower.contains("iob") ||
-                    (!nameLower.contains("male") && idx % 2 == 0)
+            val hasBnVoice = all.any { it.locale?.language.equals("bn", true) } ||
+                isLanguageReady(tts, Locale.forLanguageTag("bn-BD")) ||
+                isLanguageReady(tts, Locale.forLanguageTag("bn-IN"))
+            _hasBanglaVoice.value = hasBnVoice
 
+            _availableVoices.value = all.mapIndexed { idx, voice ->
+                val femaleHint = inferFemaleHint(voice, idx)
                 val localeTag = voice.locale?.toLanguageTag() ?: "en-US"
                 val langLabel = when {
                     localeTag.startsWith("bn", true) -> "Bangla ($localeTag)"
                     else -> "English ($localeTag)"
                 }
+                val qualityLabel = voiceQualityLabel(voice.quality)
                 VoiceOption(
                     id = voice.name,
-                    displayName = prettifyVoiceName(voice, femaleHint),
+                    displayName = prettifyVoiceName(voice, femaleHint, qualityLabel),
                     localeTag = localeTag,
                     languageLabel = langLabel,
                     isFemaleHint = femaleHint,
-                    isNetworkRequired = voice.isNetworkConnectionRequired
+                    isNetworkRequired = voice.isNetworkConnectionRequired,
+                    qualityScore = voice.quality,
+                    qualityLabel = qualityLabel
                 )
             }
         } catch (e: Exception) {
@@ -248,12 +306,61 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
         }
     }
 
-    private fun prettifyVoiceName(voice: Voice, femaleHint: Boolean): String {
+    private fun isLanguageReady(tts: TextToSpeech, locale: Locale): Boolean = try {
+        val code = tts.isLanguageAvailable(locale)
+        code >= TextToSpeech.LANG_AVAILABLE
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun localeRank(locale: Locale?): Int = when (locale?.toLanguageTag()?.lowercase()) {
+        "bn-bd" -> 0
+        "bn-in" -> 1
+        "en-us" -> 2
+        "en-gb" -> 3
+        "en-in" -> 4
+        else -> if (locale?.language == "bn") 1 else 5
+    }
+
+    private fun voiceQualityLabel(quality: Int): String = when {
+        quality >= Voice.QUALITY_VERY_HIGH -> "HD+"
+        quality >= Voice.QUALITY_HIGH -> "HD"
+        quality >= Voice.QUALITY_NORMAL -> "Natural"
+        else -> "Standard"
+    }
+
+    private fun inferFemaleHint(voice: Voice, idx: Int): Boolean {
+        val nameLower = voice.name.lowercase()
+        return when {
+            nameLower.contains("female") ||
+                nameLower.contains("-sfg") ||
+                nameLower.contains("-sfb") ||
+                nameLower.contains("-tpf") ||
+                nameLower.contains("-iol") ||
+                nameLower.contains("-iob") ||
+                nameLower.contains("-ief") ||
+                nameLower.contains("-bnf") ||
+                nameLower.contains("-bng") ||
+                nameLower.contains("-gba") ||
+                nameLower.contains("-gbc") ||
+                nameLower.contains("-ene") ||
+                nameLower.contains("-ban") -> true
+            nameLower.contains("male") ||
+                nameLower.contains("-iom") ||
+                nameLower.contains("-mol") ||
+                nameLower.contains("-rjs") ||
+                nameLower.contains("-tpd") ||
+                nameLower.contains("-bnn") -> false
+            else -> idx % 2 == 0
+        }
+    }
+
+    private fun prettifyVoiceName(voice: Voice, femaleHint: Boolean, qualityLabel: String): String {
         val lang = if (voice.locale?.language == "bn") "Bangla" else "English"
         val region = voice.locale?.country?.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
         val gender = if (femaleHint) "Female" else "Male"
-        val shortId = voice.name.substringAfterLast("-").take(6).uppercase()
-        return "$lang$region · $gender ($shortId)"
+        val net = if (voice.isNetworkConnectionRequired) " · Online" else ""
+        return "$lang$region · $gender · $qualityLabel$net"
     }
 
     override fun startListening(
@@ -276,6 +383,9 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                 return@post
             }
 
+            var lastGoodPartial = ""
+            var deliveredFinal = false
+
             try {
                 speechRecognizer?.destroy()
                 speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext).apply {
@@ -290,8 +400,8 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                         }
 
                         override fun onRmsChanged(rmsdB: Float) {
-                            val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.05f, 1f)
-                            _audioLevel.value = normalized
+                            val raw = ((rmsdB + 2f) / 11f).coerceIn(0.05f, 1f)
+                            _audioLevel.value = (_audioLevel.value * 0.35f + raw * 0.65f).coerceIn(0.05f, 1f)
                         }
 
                         override fun onBufferReceived(buffer: ByteArray?) = Unit
@@ -308,7 +418,14 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                                 SpeechRecognizer.ERROR_CLIENT -> Unit
                                 SpeechRecognizer.ERROR_NO_MATCH,
                                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                                    onNoSpeech()
+                                    val rescued = lastGoodPartial.trim()
+                                    if (!deliveredFinal && rescued.length >= 3) {
+                                        deliveredFinal = true
+                                        _partialTranscript.value = rescued
+                                        onFinal(rescued)
+                                    } else {
+                                        onNoSpeech()
+                                    }
                                 }
                                 else -> {
                                     val msg = mapSpeechError(error)
@@ -321,12 +438,15 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                         override fun onResults(results: Bundle?) {
                             _isListening.value = false
                             _audioLevel.value = 0f
-                            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            val text = matches?.firstOrNull().orEmpty().trim()
-                            _partialTranscript.value = text
-                            if (text.isNotBlank()) {
-                                onFinal(text)
-                            } else {
+                            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                            val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+                            val text = SpeechMatchSelector.pickBest(matches, scores)
+                            val rescued = text.ifBlank { lastGoodPartial.trim().takeIf { it.length >= 3 }.orEmpty() }
+                            _partialTranscript.value = rescued
+                            if (rescued.isNotBlank() && !deliveredFinal) {
+                                deliveredFinal = true
+                                onFinal(rescued)
+                            } else if (!deliveredFinal) {
                                 onNoSpeech()
                             }
                         }
@@ -337,7 +457,10 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                                 ?.firstOrNull()
                                 .orEmpty()
                             _partialTranscript.value = partial
-                            if (partial.isNotBlank()) onPartial(partial)
+                            if (partial.isNotBlank()) {
+                                lastGoodPartial = partial
+                                onPartial(partial)
+                            }
                         }
 
                         override fun onEvent(eventType: Int, params: Bundle?) = Unit
@@ -347,16 +470,36 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 500L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1450L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
                     val targetLocale = when (languageMode) {
                         LanguageMode.BANGLA -> "bn-BD"
                         LanguageMode.ENGLISH -> "en-US"
-                        LanguageMode.AUTO -> Locale.getDefault().toLanguageTag().ifBlank { "en-US" }
+                        // On Android, bn-BD recognizes both natural Bangla and common English app/action words.
+                        // Using Locale.getDefault() fell back to en-US on most phones and garbled Bangla speech.
+                        LanguageMode.AUTO -> "bn-BD"
                     }
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, targetLocale)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, targetLocale)
+                    putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
+                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        putExtra(
+                            RecognizerIntent.EXTRA_ENABLE_FORMATTING,
+                            RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY
+                        )
+                        putStringArrayListExtra(
+                            RecognizerIntent.EXTRA_BIASING_STRINGS,
+                            arrayListOf(
+                                "NOVA", "WhatsApp", "YouTube", "ChatGPT", "Gemini",
+                                "NotebookLM", "Alarm", "Timer", "Flashlight", "Torch",
+                                "Hey Google", "হোয়াটসঅ্যাপ", "ইউটিউব", "চ্যাটজিপিটি",
+                                "জেমিনি", "নোটবুকএলএম", "অ্যালার্ম", "টাইমার", "টর্চ"
+                            )
+                        )
+                    }
                 }
 
                 _isListening.value = true
@@ -393,7 +536,10 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
         onDone: () -> Unit,
         onError: (String) -> Unit
     ) {
-        val cleanText = sanitizeForSpeech(text)
+        val preferBangla = detectedLanguage == "bn" ||
+            detectedLanguage == "mixed" ||
+            settings.languageMode == LanguageMode.BANGLA
+        val cleanText = SpeechTextProcessor.cleanForSpeech(text, preferBangla)
         if (cleanText.isBlank()) {
             onDone()
             return
@@ -405,16 +551,58 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
         val req = PendingSpeech(cleanText, actualLang, settings, onDone, onError)
 
         mainHandler.post {
-            if (textToSpeech == null || !_ttsReady.value) {
-                // Queue so the reply plays automatically as soon as TTS finishes initializing
-                pendingSpeech = req
-                if (textToSpeech == null) {
-                    initTts(enginePackage = if (triedGoogleTtsFallback) GOOGLE_TTS_PACKAGE else null)
+            neuralSpeakJob?.cancel()
+            neuralSpeakJob = null
+            neuralTts.stop()
+
+            if (settings.neuralVoiceEnabled) {
+                pendingSpeech = null
+                utteranceCallbacks.clear()
+                runCatching { textToSpeech?.stop() }
+                requestAudioFocus()
+                _isSpeaking.value = true
+                _audioLevel.value = 0.2f
+
+                neuralSpeakJob = engineScope.launch {
+                    val played = try {
+                        neuralTts.synthesizeAndPlay(
+                            text = cleanText,
+                            wantsBangla = actualLang == "bn",
+                            settings = settings,
+                            onStarted = { label -> _activeEngineName.value = label },
+                            onAudioLevel = { lvl -> _audioLevel.value = lvl }
+                        )
+                    } catch (_: CancellationException) {
+                        return@launch
+                    }
+
+                    if (played) {
+                        finishSpeakingState()
+                        req.onDone()
+                    } else {
+                        if (_ttsReady.value) {
+                            _activeEngineName.value = resolveEngineDisplayName()
+                        }
+                        speakWithDeviceTts(req)
+                    }
                 }
                 return@post
             }
-            speakNow(req)
+
+            speakWithDeviceTts(req)
         }
+    }
+
+    private fun speakWithDeviceTts(req: PendingSpeech) {
+        if (textToSpeech == null || !_ttsReady.value) {
+            // Queue so the reply plays automatically as soon as TTS finishes initializing
+            pendingSpeech = req
+            if (textToSpeech == null) {
+                initPreferredTts()
+            }
+            return
+        }
+        speakNow(req)
     }
 
     private fun speakNow(req: PendingSpeech) {
@@ -457,20 +645,46 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                 }
             }
 
+            val femalePitchNudge = if (req.settings.preferredGender == VoiceGender.FEMALE) 0.04f else 0f
             val effectiveRate = (req.settings.speechRate * req.settings.voiceStyle.rateMult).coerceIn(0.6f, 2.0f)
-            val effectivePitch = (req.settings.speechPitch * req.settings.voiceStyle.pitchMult).coerceIn(0.6f, 1.6f)
+            val effectivePitch = (req.settings.speechPitch * req.settings.voiceStyle.pitchMult + femalePitchNudge)
+                .coerceIn(0.6f, 1.6f)
             tts.setSpeechRate(effectiveRate)
             tts.setPitch(effectivePitch)
 
-            val chunks = splitIntoSpeechChunks(req.text, MAX_TTS_CHUNK_LEN)
+            val chunks = SpeechTextProcessor.splitIntoChunks(req.text, MAX_TTS_CHUNK_LEN)
             if (chunks.isEmpty()) {
                 abandonAudioFocus()
                 req.onDone()
                 return
             }
 
+            val params = Bundle().apply {
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            }
+
+            val needsWarmup = req.text.length > 20
+            if (needsWarmup) {
+                val warmupId = UUID.randomUUID().toString()
+                utteranceCallbacks[warmupId] = ActiveUtteranceCallbacks(
+                    isLastChunk = false,
+                    onDone = {},
+                    onError = {}
+                )
+                tts.playSilentUtterance(40L, TextToSpeech.QUEUE_FLUSH, warmupId)
+            }
+
             var startedAny = false
             chunks.forEachIndexed { idx, chunk ->
+                if (idx > 0 && startedAny) {
+                    val pauseId = UUID.randomUUID().toString()
+                    utteranceCallbacks[pauseId] = ActiveUtteranceCallbacks(
+                        isLastChunk = false,
+                        onDone = {},
+                        onError = {}
+                    )
+                    tts.playSilentUtterance(INTER_CHUNK_PAUSE_MS, TextToSpeech.QUEUE_ADD, pauseId)
+                }
                 val utteranceId = UUID.randomUUID().toString()
                 val isLast = idx == chunks.lastIndex
                 utteranceCallbacks[utteranceId] = ActiveUtteranceCallbacks(
@@ -478,8 +692,8 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                     onDone = req.onDone,
                     onError = req.onError
                 )
-                val queueMode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                val speakResult = tts.speak(chunk, queueMode, null, utteranceId)
+                val queueMode = if (idx == 0 && !needsWarmup) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                val speakResult = tts.speak(chunk, queueMode, params, utteranceId)
                 if (speakResult == TextToSpeech.ERROR) {
                     utteranceCallbacks.remove(utteranceId)
                 } else {
@@ -504,52 +718,13 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
         }
     }
 
-    private fun sanitizeForSpeech(text: String): String = text
-        .replace(Regex("https?://\\S+"), "")
-        .replace(Regex("[*_`#>~]"), "")
-        .replace(Regex("\\s+"), " ")
-        .trim()
-
-    private fun splitIntoSpeechChunks(text: String, maxLen: Int): List<String> {
-        if (text.length <= maxLen) return listOf(text)
-        val sentences = text.split(Regex("(?<=[.!?।\\n])\\s+"))
-        val chunks = mutableListOf<String>()
-        val current = StringBuilder()
-
-        for (sentence in sentences) {
-            val s = sentence.trim()
-            if (s.isEmpty()) continue
-            if (s.length > maxLen) {
-                if (current.isNotEmpty()) {
-                    chunks.add(current.toString().trim())
-                    current.setLength(0)
-                }
-                var start = 0
-                while (start < s.length) {
-                    val end = (start + maxLen).coerceAtMost(s.length)
-                    chunks.add(s.substring(start, end).trim())
-                    start = end
-                }
-            } else if (current.length + s.length + 1 > maxLen) {
-                chunks.add(current.toString().trim())
-                current.setLength(0)
-                current.append(s)
-            } else {
-                if (current.isNotEmpty()) current.append(' ')
-                current.append(s)
-            }
-        }
-        if (current.isNotEmpty()) chunks.add(current.toString().trim())
-        return chunks
-    }
-
     override fun previewVoice(
         settings: NovaSettings,
         sampleText: String,
         onDone: () -> Unit,
         onError: (String) -> Unit
     ) {
-        val lang = if (settings.languageMode == LanguageMode.BANGLA) "bn" else "en"
+        val lang = LanguageDetector.detectLanguage(sampleText, settings.languageMode)
         speak(sampleText, lang, settings, onDone, onError)
     }
 
@@ -564,15 +739,17 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
             }
         }
 
-        val matchingLocale = cachedVoices.filter {
-            it.locale?.language.equals(desiredLocale.language, true)
-        }
-        if (matchingLocale.isEmpty()) {
-            // Check language availability directly via TTS engine before returning null
-            return null
-        }
+        val matchingLocale = cachedVoices
+            .filter { it.locale?.language.equals(desiredLocale.language, true) }
+            .sortedWith(
+                compareBy<Voice> { localeRank(it.locale) }
+                    .thenByDescending { it.quality }
+                    .thenBy { it.isNetworkConnectionRequired }
+                    .thenBy { it.latency }
+            )
+        if (matchingLocale.isEmpty()) return null
 
-        // Strongly prefer offline/local voices so playback works reliably without hanging on slow networks
+        // Strongly prefer offline/local voices sorted by highest quality (HD+ / HD) so playback starts instantly
         val localFirst = matchingLocale.filter { !it.isNetworkConnectionRequired }
         val pool = localFirst.ifEmpty { matchingLocale }
         val optionsById = _availableVoices.value.associateBy { it.id }
@@ -581,11 +758,14 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
             VoiceGender.FEMALE -> pool.firstOrNull { optionsById[it.name]?.isFemaleHint == true } ?: pool.firstOrNull()
             VoiceGender.MALE -> pool.firstOrNull { optionsById[it.name]?.isFemaleHint == false } ?: pool.firstOrNull()
             VoiceGender.ANY -> pool.firstOrNull()
-        } ?: if (tts.isLanguageAvailable(desiredLocale) >= TextToSpeech.LANG_AVAILABLE) matchingLocale.firstOrNull() else null
+        } ?: if (isLanguageReady(tts, desiredLocale)) matchingLocale.firstOrNull() else null
     }
 
     override fun stopSpeaking() {
         mainHandler.post {
+            neuralSpeakJob?.cancel()
+            neuralSpeakJob = null
+            neuralTts.stop()
             pendingSpeech = null
             utteranceCallbacks.clear()
             try {
@@ -671,6 +851,10 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
 
     override fun release() {
         stopSpeakingPulse()
+        neuralSpeakJob?.cancel()
+        neuralSpeakJob = null
+        neuralTts.stop()
+        engineScope.cancel()
         pendingSpeech = null
         utteranceCallbacks.clear()
         mainHandler.post {

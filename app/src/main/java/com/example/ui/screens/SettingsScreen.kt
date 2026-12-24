@@ -19,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Mic
@@ -75,6 +76,7 @@ import com.example.ui.theme.NovaError
 import com.example.ui.theme.NovaErrorSoft
 import com.example.ui.theme.NovaSuccess
 import com.example.ui.theme.NovaSurfaceElevated
+import com.example.voice.GeminiNeuralTtsEngine
 import java.util.Locale
 
 @Composable
@@ -96,6 +98,9 @@ fun SettingsScreen(
     onUpdateSettings: ((NovaSettings) -> NovaSettings) -> Unit,
     onPreviewVoice: () -> Unit,
     onRefreshVoices: () -> Unit,
+    activeEngineName: String = "System TTS",
+    hasBanglaVoice: Boolean = false,
+    onDownloadVoicePack: () -> Unit = {},
     onToggleWakeWord: (Boolean) -> Unit,
     onRequestMicPermission: () -> Unit,
     onRequestNotifPermission: () -> Unit,
@@ -155,10 +160,116 @@ fun SettingsScreen(
                 }
             }
             Text(
-                text = "Uses real voices installed on your device (no unauthorized voice cloning).",
+                text = if (settings.neuralVoiceEnabled) {
+                    "Studio AI neural voice delivers natural human-like Bangla & English, with Google Speech Services offline fallback."
+                } else {
+                    "Uses neural voices installed on your device (Google Speech Services preferred for natural Bangla & English)."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Studio AI Voice (Ultra-Natural)", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        text = "Natural human female/male speech via cloud AI",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.neuralVoiceEnabled,
+                    onCheckedChange = { checked -> onUpdateSettings { it.copy(neuralVoiceEnabled = checked) } },
+                    colors = SwitchDefaults.colors(checkedTrackColor = ElectricViolet),
+                    modifier = Modifier.testTag("studio_voice_switch")
+                )
+            }
+
+            if (settings.neuralVoiceEnabled) {
+                val orderedPersonas = remember(settings.preferredGender) {
+                    when (settings.preferredGender) {
+                        VoiceGender.MALE -> GeminiNeuralTtsEngine.personas.filter { !it.isFemale } +
+                            GeminiNeuralTtsEngine.personas.filter { it.isFemale }
+                        else -> GeminiNeuralTtsEngine.personas.filter { it.isFemale } +
+                            GeminiNeuralTtsEngine.personas.filter { !it.isFemale }
+                    }
+                }
+                val activePersonaId = GeminiNeuralTtsEngine.resolvePersonaName(settings)
+                Spacer(modifier = Modifier.height(6.dp))
+                Text("AI Voice Persona", style = MaterialTheme.typography.labelLarge, color = NovaCyan)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    orderedPersonas.forEach { persona ->
+                        FilterChip(
+                            selected = activePersonaId == persona.id,
+                            onClick = {
+                                onUpdateSettings { cur ->
+                                    cur.copy(
+                                        neuralVoiceName = persona.id,
+                                        preferredGender = if (persona.isFemale) VoiceGender.FEMALE else VoiceGender.MALE
+                                    )
+                                }
+                            },
+                            label = { Text("${persona.label} · ${persona.subtitle}") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ElectricViolet,
+                                selectedLabelColor = Color.White
+                            ),
+                            modifier = Modifier.testTag("persona_chip_${persona.id.lowercase()}")
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Surface(
+                color = NovaSurfaceElevated,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = if (settings.neuralVoiceEnabled || hasBanglaVoice) Icons.Default.CheckCircle else Icons.Default.ErrorOutline,
+                        contentDescription = null,
+                        tint = if (settings.neuralVoiceEnabled || hasBanglaVoice) NovaSuccess else NovaErrorSoft,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Engine: $activeEngineName",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            text = when {
+                                settings.neuralVoiceEnabled && hasBanglaVoice ->
+                                    "Studio AI Female Voice active · Offline Bangla backup ready"
+                                settings.neuralVoiceEnabled ->
+                                    "Studio AI Voice active (online) · Offline pack optional"
+                                hasBanglaVoice ->
+                                    "Bangla & English voices ready (HD ranked first)"
+                                else ->
+                                    "Bangla voice pack missing · Install for natural speech"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
             Spacer(modifier = Modifier.height(8.dp))
 
             // Gender Filter
@@ -197,7 +308,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Specific device voices list (Bangla/English)
+            // Specific device voices list (Bangla HD first, then English HD)
             if (availableVoices.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text("Available Device Voices (${availableVoices.size})", style = MaterialTheme.typography.labelLarge, color = NovaCyan)
@@ -205,11 +316,19 @@ fun SettingsScreen(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    availableVoices.take(8).forEach { v ->
+                    availableVoices.take(16).forEach { v ->
                         FilterChip(
                             selected = settings.selectedVoiceId == v.id,
-                            onClick = { onUpdateSettings { it.copy(selectedVoiceId = v.id) } },
-                            label = { Text(v.displayName) }
+                            onClick = {
+                                onUpdateSettings { cur ->
+                                    cur.copy(selectedVoiceId = if (cur.selectedVoiceId == v.id) "" else v.id)
+                                }
+                            },
+                            label = { Text(v.displayName) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ElectricViolet,
+                                selectedLabelColor = Color.White
+                            )
                         )
                     }
                 }
@@ -252,14 +371,31 @@ fun SettingsScreen(
             }
 
             Spacer(modifier = Modifier.height(8.dp))
-            Button(
-                onClick = onPreviewVoice,
-                colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
-                modifier = Modifier.fillMaxWidth().testTag("preview_voice_button")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Default.PlayArrow, contentDescription = null)
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Preview Voice")
+                Button(
+                    onClick = onPreviewVoice,
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("preview_voice_button")
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Preview")
+                }
+                OutlinedButton(
+                    onClick = onDownloadVoicePack,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("download_voice_button")
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("HD Voices")
+                }
             }
         }
 
@@ -529,7 +665,7 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Encrypted on this device with Android Keystore and sent only in the x-goog-api-key header to Google Gemini. Primary: gemini-4-hydrogen · Fallback: gemini-3.5-flash-lite.",
+                text = "Encrypted on this device with Android Keystore and sent only in the x-goog-api-key header to Google Gemini. Primary: gemini-3.5-flash-lite (Fast) · Fallback: gemini-4-hydrogen.",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

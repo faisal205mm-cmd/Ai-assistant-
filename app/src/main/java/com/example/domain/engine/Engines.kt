@@ -16,6 +16,8 @@ interface VoiceEngine {
     val partialTranscript: StateFlow<String>
     val availableVoices: StateFlow<List<VoiceOption>>
     val ttsReady: StateFlow<Boolean>
+    val activeEngineName: StateFlow<String>
+    val hasBanglaVoice: StateFlow<Boolean>
     val lastError: StateFlow<String?>
 
     fun startListening(

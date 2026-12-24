@@ -129,3 +129,45 @@ interface ConnectedAppDao {
     @Query("DELETE FROM connected_apps WHERE packageName = :packageName")
     suspend fun deleteByPackage(packageName: String)
 }
+
+@Dao
+interface ConnectedAppEventDao {
+    @Query("SELECT * FROM connected_app_events ORDER BY timestamp DESC LIMIT 200")
+    fun observeAll(): Flow<List<ConnectedAppEventEntity>>
+
+    @Query("SELECT * FROM connected_app_events WHERE packageName = :packageName ORDER BY timestamp DESC LIMIT 100")
+    fun observeForPackage(packageName: String): Flow<List<ConnectedAppEventEntity>>
+
+    @Query("SELECT * FROM connected_app_events WHERE packageName = :packageName ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun getRecentForPackage(packageName: String, limit: Int): List<ConnectedAppEventEntity>
+
+    @Query("SELECT * FROM connected_app_events WHERE packageName = :packageName AND title = :title AND content = :content AND timestamp >= :sinceMillis LIMIT 1")
+    suspend fun findRecentDuplicate(
+        packageName: String,
+        title: String,
+        content: String,
+        sinceMillis: Long
+    ): ConnectedAppEventEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: ConnectedAppEventEntity): Long
+
+    @Query("DELETE FROM connected_app_events WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM connected_app_events WHERE packageName = :packageName")
+    suspend fun deleteForPackage(packageName: String)
+
+    @Query(
+        """
+        DELETE FROM connected_app_events
+        WHERE packageName = :packageName AND id NOT IN (
+            SELECT id FROM connected_app_events
+            WHERE packageName = :packageName
+            ORDER BY timestamp DESC
+            LIMIT :keepLimit
+        )
+        """
+    )
+    suspend fun trimOldForPackage(packageName: String, keepLimit: Int = 60)
+}

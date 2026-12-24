@@ -15,9 +15,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         MemoryEntity::class,
         NoteEntity::class,
         ReminderEntity::class,
-        ConnectedAppEntity::class
+        ConnectedAppEntity::class,
+        ConnectedAppEventEntity::class
     ],
-    version = 2,
+    version = 4,
     exportSchema = false
 )
 abstract class NovaDatabase : RoomDatabase() {
@@ -27,6 +28,7 @@ abstract class NovaDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
     abstract fun reminderDao(): ReminderDao
     abstract fun connectedAppDao(): ConnectedAppDao
+    abstract fun connectedAppEventDao(): ConnectedAppEventDao
 
     companion object {
         @Volatile
@@ -48,6 +50,33 @@ abstract class NovaDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `connected_app_events` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `packageName` TEXT NOT NULL,
+                        `appName` TEXT NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `timestamp` INTEGER NOT NULL,
+                        `notificationKey` TEXT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_connected_app_events_packageName` ON `connected_app_events` (`packageName`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_connected_app_events_timestamp` ON `connected_app_events` (`timestamp`)")
+            }
+        }
+
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `imagePath` TEXT")
+            }
+        }
+
         fun getInstance(context: Context): NovaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -55,7 +84,7 @@ abstract class NovaDatabase : RoomDatabase() {
                     NovaDatabase::class.java,
                     "nova_ai_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

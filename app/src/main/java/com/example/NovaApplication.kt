@@ -9,6 +9,7 @@ import com.example.data.repository.NovaRepository
 import com.example.tools.AppActionTool
 import com.example.tools.AppLauncherTool
 import com.example.tools.CalculatorTool
+import com.example.tools.DeviceAssistantTool
 import com.example.tools.DeviceSettingsTool
 import com.example.tools.NotesTool
 import com.example.tools.ReminderTool
@@ -39,6 +40,7 @@ class NovaApplication : Application() {
     val appLauncherTool by lazy { AppLauncherTool(this, repository) }
     val appActionTool by lazy { AppActionTool(this, repository) }
     val deviceSettingsTool by lazy { DeviceSettingsTool(this) }
+    val deviceAssistantTool by lazy { DeviceAssistantTool(this) }
 
     val toolRegistry by lazy {
         ToolRegistry(
@@ -49,7 +51,8 @@ class NovaApplication : Application() {
                 notesTool,
                 appLauncherTool,
                 appActionTool,
-                deviceSettingsTool
+                deviceSettingsTool,
+                deviceAssistantTool
             )
         )
     }

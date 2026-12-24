@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import com.example.core.SensitiveDataGuard
 import com.example.data.local.ConnectedAppEntity
+import com.example.data.local.ConnectedAppEventEntity
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MemoryEntity
 import com.example.data.local.MessageEntity
@@ -13,6 +14,7 @@ import com.example.data.local.UserPreferencesStore
 import com.example.data.local.toDomain
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.ConnectedApp
+import com.example.domain.model.ConnectedAppEvent
 import com.example.domain.model.ConversationSummary
 import com.example.domain.model.MemoryItem
 import com.example.domain.model.NoteItem
@@ -59,6 +61,13 @@ class NovaRepository(
     val connectedAppsFlow: Flow<List<ConnectedApp>> = database.connectedAppDao().observeAll()
         .map { list -> list.map { it.toDomain() } }
 
+    val connectedAppEventsFlow: Flow<List<ConnectedAppEvent>> = database.connectedAppEventDao().observeAll()
+        .map { list -> list.map { it.toDomain() } }
+
+    fun observeAppEvents(packageName: String): Flow<List<ConnectedAppEvent>> =
+        database.connectedAppEventDao().observeForPackage(packageName)
+            .map { list -> list.map { it.toDomain() } }
+
     fun observeMessages(conversationId: Long): Flow<List<ChatMessage>> =
         database.messageDao().observeForConversation(conversationId)
             .map { list -> list.map { it.toDomain() } }
@@ -77,7 +86,8 @@ class NovaRepository(
         detectedLanguage: String = "en",
         toolName: String? = null,
         sources: List<SourceLink> = emptyList(),
-        isError: Boolean = false
+        isError: Boolean = false,
+        imagePath: String? = null
     ): Long {
         val now = System.currentTimeMillis()
         val id = database.messageDao().insert(
@@ -89,7 +99,8 @@ class NovaRepository(
                 detectedLanguage = detectedLanguage,
                 toolName = toolName,
                 sourcesJson = SourceJsonCodec.encode(sources),
-                isError = isError
+                isError = isError,
+                imagePath = imagePath
             )
         )
         val conv = database.conversationDao().getById(conversationId)
@@ -228,7 +239,56 @@ class NovaRepository(
 
     suspend fun disconnectApp(packageName: String) {
         database.connectedAppDao().deleteByPackage(packageName)
+        database.connectedAppEventDao().deleteForPackage(packageName)
     }
+
+    suspend fun recordConnectedAppEvent(
+        packageName: String,
+        appName: String,
+        source: String,
+        title: String,
+        content: String,
+        timestamp: Long = System.currentTimeMillis(),
+        notificationKey: String? = null
+    ): Long? {
+        val cleanTitle = title.trim().take(120)
+        val cleanContent = content.trim().take(1000)
+        if (cleanTitle.isBlank() && cleanContent.isBlank()) return null
+
+        val dao = database.connectedAppEventDao()
+        if (source == "notification") {
+            val dup = dao.findRecentDuplicate(
+                packageName = packageName,
+                title = cleanTitle,
+                content = cleanContent,
+                sinceMillis = timestamp - 120_000L
+            )
+            if (dup != null) return null
+        }
+
+        val id = dao.insert(
+            ConnectedAppEventEntity(
+                packageName = packageName.trim(),
+                appName = appName.trim().ifBlank { packageName },
+                source = source,
+                title = cleanTitle,
+                content = cleanContent,
+                timestamp = timestamp,
+                notificationKey = notificationKey
+            )
+        )
+        dao.trimOldForPackage(packageName.trim(), keepLimit = 60)
+        return id
+    }
+
+    suspend fun getRecentAppEvents(packageName: String, limit: Int = 15): List<ConnectedAppEvent> =
+        database.connectedAppEventDao().getRecentForPackage(packageName, limit).map { it.toDomain() }
+
+    suspend fun deleteConnectedAppEvent(id: Long) =
+        database.connectedAppEventDao().deleteById(id)
+
+    suspend fun clearConnectedAppEvents(packageName: String) =
+        database.connectedAppEventDao().deleteForPackage(packageName)
 
     suspend fun updateSettings(transform: (NovaSettings) -> NovaSettings) =
         preferencesStore.update(transform)

@@ -16,8 +16,10 @@ import com.example.domain.engine.LanguageDetector
 import com.example.domain.engine.SafeExpressionEvaluator
 import com.example.domain.engine.VoiceCommandRouter
 import com.example.domain.engine.VoiceStopCommandDetector
+import com.example.core.ConnectedAppDataHelper
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.ConnectedApp
+import com.example.domain.model.ConnectedAppEvent
 import com.example.domain.model.ConversationSummary
 import com.example.domain.model.LaunchableApp
 import com.example.domain.model.MemoryItem
@@ -107,12 +109,17 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     val connectedApps: StateFlow<List<ConnectedApp>> = repository.connectedAppsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val connectedAppEvents: StateFlow<List<ConnectedAppEvent>> = repository.connectedAppEventsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val isListening: StateFlow<Boolean> = voice.isListening
     val isSpeaking: StateFlow<Boolean> = voice.isSpeaking
     val audioLevel: StateFlow<Float> = voice.audioLevel
     val partialTranscript: StateFlow<String> = voice.partialTranscript
     val availableVoices: StateFlow<List<VoiceOption>> = voice.availableVoices
     val ttsReady: StateFlow<Boolean> = voice.ttsReady
+    val activeTtsEngineName: StateFlow<String> = voice.activeEngineName
+    val hasBanglaVoice: StateFlow<Boolean> = voice.hasBanglaVoice
     val wakeWordActive: StateFlow<Boolean> = wakeWord.isActive
     val wakeWordStatus: StateFlow<String> = wakeWord.statusMessage
     val wakeWordSupported: Boolean get() = wakeWord.isSupported
@@ -389,20 +396,33 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     repository.addMessage(convId, "user", text, detectedLang)
                 }
 
-                // Offline fast-path: calculator and direct device intents (Call, SMS, WhatsApp, YouTube, Google)
+                // Instant local fast-path (<5ms): calculator & direct Bangla/Banglish/English device commands
+                val localCalc = SafeExpressionEvaluator.evaluate(text)
+                if (localCalc.isSuccess) {
+                    val calc = localCalc.getOrThrow()
+                    val calcMsg = "${calc.normalizedExpression} = ${calc.formatted}"
+                    finalizeAssistantReply(convId, calcMsg, detectedLang, "calculator", emptyList(), currentSettings)
+                    return@launch
+                }
+
                 val routedLocal = VoiceCommandRouter.parse(text)
-                val isOnline = hasInternetConnection()
-                if (!isOnline) {
-                    val localCalc = SafeExpressionEvaluator.evaluate(text)
-                    if (localCalc.isSuccess) {
-                        val calcMsg = "Offline Calculator: ${localCalc.getOrThrow().normalizedExpression} = ${localCalc.getOrThrow().formatted}"
-                        finalizeAssistantReply(convId, calcMsg, detectedLang, "calculator", emptyList(), currentSettings)
-                        return@launch
-                    }
-                    if (routedLocal != null) {
-                        dispatchAppActionOrConfirm(convId, routedLocal.toolId, routedLocal.args, routedLocal.displayLabel, text, history, emptyList(), detectedLang, currentSettings, null)
-                        return@launch
-                    }
+                if (routedLocal != null) {
+                    dispatchAppActionOrConfirm(
+                        convId,
+                        routedLocal.toolId,
+                        routedLocal.args,
+                        routedLocal.displayLabel,
+                        text,
+                        history,
+                        emptyList(),
+                        detectedLang,
+                        currentSettings,
+                        null
+                    )
+                    return@launch
+                }
+
+                if (!hasInternetConnection()) {
                     throw IllegalStateException("No internet connection. Local tools (Calculator, Notes, Reminders, Call/SMS, App Launcher, Settings) still work.")
                 }
 
@@ -540,7 +560,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             toolId,
             toolResult.sources,
             currentSettings,
-            suggestedMemory
+            suggestedMemory,
+            imagePath = toolResult.imagePath
         )
     }
 
@@ -556,7 +577,20 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             "google_search" -> "Google Search"
             "maps" -> "Open Maps"
             "youtube_search" -> "Search YouTube"
+            "youtube_best_video" -> "Best YouTube Video"
+            "notebooklm_overview" -> "NotebookLM Audio"
+            "chatgpt_image" -> "ChatGPT Image"
             else -> "App Action"
+        }
+        "device_assistant" -> when (actionType) {
+            "set_alarm" -> "Set Alarm"
+            "show_alarms" -> "Show Alarms"
+            "set_timer" -> "Set Timer"
+            "flashlight_on" -> "Flashlight On"
+            "flashlight_off" -> "Flashlight Off"
+            "calendar_event" -> "Add Calendar Event"
+            "open_assistant" -> "Google Assistant"
+            else -> "Device Assistant"
         }
         else -> "Proceed"
     }
@@ -590,10 +624,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // Skip confirmation popup for read-only search commands (Google Search / YouTube Search / Maps)
+        // Skip confirmation popup for read-only search / ranking / NotebookLM / ChatGPT image / instant device_assistant actions
         val isReadOnlySearch = toolId == "app_action" &&
-            actionType in listOf("google_search", "youtube_search", "maps")
-        val isConsequentialExternal = (toolId == "app_launcher" || toolId == "device_settings" || toolId == "app_action") && !isReadOnlySearch
+            actionType in listOf("google_search", "youtube_search", "youtube_best_video", "notebooklm_overview", "chatgpt_image", "maps")
+        val isInstantAssistant = toolId == "device_assistant"
+        val isConsequentialExternal = (toolId == "app_launcher" || toolId == "device_settings" || toolId == "app_action") && !isReadOnlySearch && !isInstantAssistant
 
         if (currentSettings.confirmSensitiveActions && isConsequentialExternal) {
             val detail = if (toolId == "app_action") {
@@ -661,11 +696,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         toolName: String?,
         sources: List<SourceLink>,
         currentSettings: NovaSettings,
-        suggestedMemory: String? = null
+        suggestedMemory: String? = null,
+        imagePath: String? = null
     ) {
         val replyLang = LanguageDetector.detectLanguage(reply, currentSettings.languageMode)
         if (currentSettings.keepTranscriptHistory) {
-            repository.addMessage(convId, "assistant", reply, replyLang, toolName, sources)
+            repository.addMessage(convId, "assistant", reply, replyLang, toolName, sources, imagePath = imagePath)
         }
         val shouldSpeak = currentSettings.autoSpeakReplies || _voiceAgentActive.value
         _uiState.value = _uiState.value.copy(
@@ -919,6 +955,94 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun addConnectedAppEntry(target: ConnectedApp, source: String, title: String, content: String) {
+        viewModelScope.launch {
+            repository.recordConnectedAppEvent(
+                packageName = target.packageName,
+                appName = target.appName,
+                source = source,
+                title = title,
+                content = content
+            )
+            showToast("Saved to ${target.appName}")
+        }
+    }
+
+    fun deleteConnectedAppEvent(eventId: Long) {
+        viewModelScope.launch {
+            repository.deleteConnectedAppEvent(eventId)
+        }
+    }
+
+    fun clearConnectedAppEvents(packageName: String, appName: String) {
+        viewModelScope.launch {
+            repository.clearConnectedAppEvents(packageName)
+            showToast("Cleared saved data for $appName")
+        }
+    }
+
+    fun askNovaAboutConnectedApp(target: ConnectedApp, events: List<ConnectedAppEvent>) {
+        val prompt = ConnectedAppDataHelper.buildSummaryPrompt(target.appName, events)
+        sendUserMessage(prompt)
+    }
+
+    fun importSharedContent(subject: String, text: String, sourcePackage: String?) {
+        val cleanText = text.trim()
+        if (cleanText.isBlank()) return
+        viewModelScope.launch {
+            val allConnected = repository.getConnectedApps()
+            val matched = when {
+                !sourcePackage.isNullOrBlank() -> allConnected.firstOrNull { it.packageName == sourcePackage }
+                else -> null
+            } ?: allConnected.firstOrNull {
+                cleanText.contains(it.appName, ignoreCase = true)
+            }
+            val pkg = matched?.packageName ?: sourcePackage?.takeIf { it.isNotBlank() } ?: "android.shared"
+            val name = matched?.appName ?: if (pkg == "android.shared") "Shared Content" else pkg.substringAfterLast('.')
+            repository.recordConnectedAppEvent(
+                packageName = pkg,
+                appName = name,
+                source = "shared",
+                title = subject.ifBlank { "Shared from $name" },
+                content = cleanText
+            )
+            showToast("Saved shared data to $name")
+        }
+    }
+
+    fun importSharedImage(localPath: String, caption: String, sourcePackage: String?) {
+        if (localPath.isBlank()) return
+        viewModelScope.launch {
+            val allConnected = repository.getConnectedApps()
+            val matched = sourcePackage?.takeIf { it.isNotBlank() }?.let { pkg ->
+                allConnected.firstOrNull { it.packageName == pkg }
+            } ?: allConnected.firstOrNull { it.appName.contains("ChatGPT", ignoreCase = true) }
+            val appName = matched?.appName ?: if (sourcePackage?.contains("openai", true) == true) "ChatGPT" else "Shared Image"
+            val pkg = matched?.packageName ?: sourcePackage?.takeIf { it.isNotBlank() } ?: "android.shared"
+
+            val convId = _activeConversationId.value ?: repository.createConversation("$appName Image").also {
+                _activeConversationId.value = it
+            }
+            val displayText = caption.ifBlank { "$appName থেকে শেয়ার করা ছবিটি এখানে দেখানো হলো।" }
+            repository.addMessage(
+                conversationId = convId,
+                role = "assistant",
+                content = displayText,
+                detectedLanguage = LanguageDetector.detectLanguage(displayText, settings.value.languageMode),
+                toolName = "chatgpt_image",
+                imagePath = localPath
+            )
+            repository.recordConnectedAppEvent(
+                packageName = pkg,
+                appName = appName,
+                source = "shared",
+                title = "Shared Image",
+                content = caption.ifBlank { "Image received from $appName" }
+            )
+            showToast("Image displayed from $appName")
+        }
+    }
+
     fun hasContactsPermission(): Boolean = app.appActionTool.hasContactsPermission()
 
     fun runAppAction(
@@ -1014,10 +1138,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun previewCurrentVoice() {
         val s = settings.value
-        val sample = if (s.languageMode.code == "bn") {
-            "নমস্কার! আমি নোভা এআই, আপনার ব্যক্তিগত বাংলা ও ইংরেজি ভয়েস অ্যাসিস্ট্যান্ট।"
-        } else {
-            "Hello! I am NOVA AI, your bilingual personal voice assistant."
+        val sample = when (s.languageMode.code) {
+            "bn" -> "নমস্কার! আমি নোভা এআই, আপনার ব্যক্তিগত বাংলা ও ইংরেজি ভয়েস অ্যাসিস্ট্যান্ট। এখন আমার কণ্ঠ আগের চেয়ে অনেক স্পষ্ট ও স্বাভাবিক।"
+            "en" -> "Hello! I am NOVA AI, your bilingual personal voice assistant. My voice is now clearer, warmer, and more natural."
+            else -> "হ্যালো! আমি নোভা এআই। I am ready to talk clearly in both বাংলা and English."
         }
         voice.previewVoice(s, sample, onError = { showToast(it) })
     }

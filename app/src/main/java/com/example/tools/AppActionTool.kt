@@ -1,10 +1,13 @@
 package com.example.tools
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.ContactsContract
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -30,6 +33,9 @@ enum class AppActionType(val id: String, val label: String) {
     EMAIL("email", "Email"),
     GOOGLE_SEARCH("google_search", "Google"),
     YOUTUBE_SEARCH("youtube_search", "YouTube"),
+    YOUTUBE_BEST_VIDEO("youtube_best_video", "Best YouTube Video"),
+    NOTEBOOKLM_OVERVIEW("notebooklm_overview", "NotebookLM Audio"),
+    CHATGPT_IMAGE("chatgpt_image", "ChatGPT Image"),
     MAPS("maps", "Maps"),
     SHARE_TEXT("share_text", "Share to App")
 }
@@ -80,7 +86,7 @@ class AppActionTool(
     override val id = "app_action"
     override val name = "Connected App Action"
     override val inputSchemaDescription =
-        "{ actionType: whatsapp_message|whatsapp_call|phone_call|sms|email|google_search|youtube_search|maps|share_text, contact: name or phone/email, message: text body or search query, appName: optional connected app }"
+        "{ actionType: whatsapp_message|whatsapp_call|phone_call|sms|email|google_search|youtube_search|youtube_best_video|notebooklm_overview|chatgpt_image|maps|share_text, contact: name or phone/email, message: text body/topic/URL/image prompt, appName: optional connected app, callMode: voice|video }"
 
     fun hasContactsPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
@@ -113,9 +119,19 @@ class AppActionTool(
         results.distinctBy { PhoneNumberNormalizer.toDialable(it.phoneNumber) }
     }
 
-    private fun findWhatsAppVoipCallDataId(phoneDigits: String): Pair<Long, String>? {
+    private fun findWhatsAppVoipCallDataId(phoneDigits: String, preferVideo: Boolean = false): Pair<Long, String>? {
         if (!hasContactsPermission() || phoneDigits.length < 7) return null
         val tail = phoneDigits.takeLast(8)
+        val primaryMime = if (preferVideo) {
+            "vnd.android.cursor.item/vnd.com.whatsapp.video.call"
+        } else {
+            "vnd.android.cursor.item/vnd.com.whatsapp.voip.call"
+        }
+        val secondaryMime = if (preferVideo) {
+            "vnd.android.cursor.item/vnd.com.whatsapp.voip.call"
+        } else {
+            "vnd.android.cursor.item/vnd.com.whatsapp.video.call"
+        }
         return try {
             val uri = ContactsContract.Data.CONTENT_URI
             val projection = arrayOf(
@@ -124,24 +140,23 @@ class AppActionTool(
                 ContactsContract.Data.DATA1
             )
             val selection = "(${ContactsContract.Data.MIMETYPE} = ? OR ${ContactsContract.Data.MIMETYPE} = ?)"
-            val args = arrayOf(
-                "vnd.android.cursor.item/vnd.com.whatsapp.voip.call",
-                "vnd.android.cursor.item/vnd.com.whatsapp.video.call"
-            )
+            val args = arrayOf(primaryMime, secondaryMime)
             context.contentResolver.query(uri, projection, selection, args, null)?.use { cursor ->
                 val idIdx = cursor.getColumnIndex(ContactsContract.Data._ID)
                 val mimeIdx = cursor.getColumnIndex(ContactsContract.Data.MIMETYPE)
                 val data1Idx = cursor.getColumnIndex(ContactsContract.Data.DATA1)
+                var fallbackMatch: Pair<Long, String>? = null
                 while (cursor.moveToNext()) {
                     val data1 = if (data1Idx >= 0) cursor.getString(data1Idx).orEmpty() else ""
                     if (data1.filter { it.isDigit() }.contains(tail)) {
                         val id = cursor.getLong(idIdx)
                         val mime = cursor.getString(mimeIdx)
-                        return Pair(id, mime)
+                        if (mime == primaryMime) return Pair(id, mime)
+                        if (fallbackMatch == null) fallbackMatch = Pair(id, mime)
                     }
                 }
+                fallbackMatch
             }
-            null
         } catch (e: Exception) {
             Log.w(TAG, "WhatsApp VoIP contact lookup unavailable", e)
             null
@@ -153,19 +168,23 @@ class AppActionTool(
         val contactQuery = args["contact"].orEmpty().ifBlank { args["title"].orEmpty() }.trim()
         val messageBody = args["message"].orEmpty().ifBlank { args["query"].orEmpty() }.trim()
         val appNameHint = args["appName"].orEmpty().trim()
+        val preferVideo = args["callMode"].orEmpty().equals("video", ignoreCase = true)
 
         val action = AppActionType.entries.firstOrNull { it.id == actionRaw }
             ?: inferActionType(actionRaw, appNameHint)
 
         return when (action) {
             AppActionType.WHATSAPP_MESSAGE -> handleWhatsAppMessage(contactQuery, messageBody)
-            AppActionType.WHATSAPP_CALL -> handleWhatsAppCall(contactQuery)
+            AppActionType.WHATSAPP_CALL -> handleWhatsAppCall(contactQuery, preferVideo)
             AppActionType.PHONE_CALL -> handlePhoneCall(contactQuery)
             AppActionType.SMS -> handleSms(contactQuery, messageBody)
             AppActionType.EMAIL -> handleEmail(contactQuery, messageBody)
             AppActionType.GOOGLE_SEARCH -> handleGoogleSearch(messageBody.ifBlank { contactQuery })
             AppActionType.MAPS -> handleMaps(messageBody.ifBlank { contactQuery })
             AppActionType.YOUTUBE_SEARCH -> handleYouTube(messageBody.ifBlank { contactQuery })
+            AppActionType.YOUTUBE_BEST_VIDEO -> handleYouTubeBestVideo(messageBody.ifBlank { contactQuery })
+            AppActionType.NOTEBOOKLM_OVERVIEW -> handleNotebookLmOverview(messageBody.ifBlank { contactQuery })
+            AppActionType.CHATGPT_IMAGE -> handleChatGptImage(messageBody.ifBlank { contactQuery })
             AppActionType.SHARE_TEXT -> handleShareToConnectedApp(appNameHint, messageBody.ifBlank { contactQuery })
         }
     }
@@ -173,6 +192,13 @@ class AppActionTool(
     private fun inferActionType(actionRaw: String, appHint: String): AppActionType {
         val combined = "$actionRaw $appHint".lowercase()
         return when {
+            "notebook" in combined || "audio overview" in combined || "নোটবুক" in combined -> AppActionType.NOTEBOOKLM_OVERVIEW
+            ("chatgpt" in combined || "openai" in combined || "চ্যাটজিপিটি" in combined) &&
+                listOf("image", "photo", "pic", "picture", "draw", "ছবি", "ইমেজ").any { it in combined } ->
+                AppActionType.CHATGPT_IMAGE
+            ("youtube" in combined || "ইউটিউব" in combined) &&
+                listOf("best", "top", "good", "recommend", "sera", "bhalo", "সেরা", "ভালো", "কোনটা").any { it in combined } ->
+                AppActionType.YOUTUBE_BEST_VIDEO
             "whatsapp" in combined && "call" in combined -> AppActionType.WHATSAPP_CALL
             "whatsapp" in combined -> AppActionType.WHATSAPP_MESSAGE
             "google" in combined || "গুগল" in combined -> AppActionType.GOOGLE_SEARCH
@@ -244,27 +270,30 @@ class AppActionTool(
         }
     }
 
-    private suspend fun handleWhatsAppCall(contact: String): ToolExecutionResult {
+    private suspend fun handleWhatsAppCall(contact: String, preferVideo: Boolean = false): ToolExecutionResult {
         return when (val res = resolveRecipient(contact)) {
             is RecipientResolution.Resolved -> {
                 val waDigits = PhoneNumberNormalizer.toWhatsAppDigits(res.phoneNumber)
-                val voipData = findWhatsAppVoipCallDataId(waDigits)
+                val voipData = findWhatsAppVoipCallDataId(waDigits, preferVideo)
                 if (voipData != null) {
                     val (dataId, mimeType) = voipData
                     try {
-                        val callIntent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(Uri.parse("content://com.android.contacts/data/$dataId"), mimeType)
-                            setPackage("com.whatsapp")
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        if (callIntent.resolveActivity(context.packageManager) != null) {
-                            context.startActivity(callIntent)
-                            return ToolExecutionResult(
-                                toolId = id,
-                                success = true,
-                                summary = "Starting WhatsApp call screen for ${res.displayName}.",
-                                factualData = "Opened WhatsApp VoIP call intent for ${res.displayName}."
-                            )
+                        for (pkg in listOf("com.whatsapp", "com.whatsapp.w4b")) {
+                            val callIntent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(Uri.parse("content://com.android.contacts/data/$dataId"), mimeType)
+                                setPackage(pkg)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            if (callIntent.resolveActivity(context.packageManager) != null) {
+                                context.startActivity(callIntent)
+                                val kind = if (mimeType.contains("video")) "video call" else "voice call"
+                                return ToolExecutionResult(
+                                    toolId = id,
+                                    success = true,
+                                    summary = "Starting WhatsApp $kind to ${res.displayName}.",
+                                    factualData = "Opened WhatsApp $kind intent for ${res.displayName}."
+                                )
+                            }
                         }
                     } catch (e: Exception) {
                         Log.w(TAG, "Direct WhatsApp VoIP intent failed, falling back to chat", e)
@@ -475,32 +504,279 @@ class AppActionTool(
         }
     }
 
-    private suspend fun handleShareToConnectedApp(appNameHint: String, text: String): ToolExecutionResult {
-        if (text.isBlank()) return clarificationResult("What text would you like to send or share?")
-        val connected = repository.getConnectedApps()
-        val targetApp = connected.firstOrNull {
-            appNameHint.isNotBlank() && (
-                it.appName.contains(appNameHint, true) ||
-                    (it.alias.isNotBlank() && it.alias.contains(appNameHint, true))
-                )
+    private suspend fun handleYouTubeBestVideo(query: String): ToolExecutionResult = withContext(Dispatchers.IO) {
+        if (query.isBlank()) return@withContext clarificationResult("Which topic should I search on YouTube to find the best video?")
+        val rawVideos = YouTubeResultParser.searchLive(query, limit = 8)
+        if (rawVideos.isEmpty()) {
+            // Fall back cleanly to opening YouTube search directly so the user isn't blocked
+            val openFallback = handleYouTube(query)
+            return@withContext openFallback.copy(
+                summary = "Could not fetch live YouTube ranking right now, so I opened YouTube search for \"$query\".",
+                factualData = "Live YouTube HTML results unavailable; opened YouTube search directly for \"$query\"."
+            )
         }
+
+        val ranked = YouTubeResultParser.rankBestVideos(query, rawVideos).take(5)
+        val best = ranked.first()
+        val sources = YouTubeResultParser.toSourceLinks(ranked)
+        val facts = buildString {
+            appendLine("Live YouTube search results for \"$query\" (ranked by topic relevance, views, and duration):")
+            appendLine("BEST PICK (#1):")
+            appendLine("- Title: ${best.title}")
+            appendLine("- Channel: ${best.channel}")
+            if (best.viewCountText.isNotBlank()) appendLine("- Views: ${best.viewCountText}")
+            appendLine("- Duration: ${best.durationText}")
+            if (best.publishedText.isNotBlank()) appendLine("- Published: ${best.publishedText}")
+            appendLine("- URL: ${best.url}")
+            if (ranked.size > 1) {
+                appendLine("Other top options:")
+                ranked.drop(1).take(3).forEachIndexed { idx, v ->
+                    appendLine("${idx + 2}. ${v.title} — ${v.channel} (${v.viewCountText.ifBlank { "views n/a" }}, ${v.durationText}) ${v.url}")
+                }
+            }
+        }
+
+        ToolExecutionResult(
+            toolId = id,
+            success = true,
+            summary = "Best YouTube video for \"$query\": ${best.title} (${best.channel}, ${best.viewCountText.ifBlank { best.durationText }}).",
+            factualData = facts,
+            sources = sources
+        )
+    }
+
+    private suspend fun handleNotebookLmOverview(topicOrUrl: String): ToolExecutionResult = withContext(Dispatchers.IO) {
+        if (topicOrUrl.isBlank()) {
+            return@withContext clarificationResult("Please give a YouTube link or topic to create an Audio Overview with NotebookLM.")
+        }
+
+        val directUrl = YouTubeResultParser.extractFirstUrl(topicOrUrl)
+        var pickedVideo: YouTubeVideoCandidate? = null
+        val targetUrl: String
+        val sources = mutableListOf<com.example.domain.model.SourceLink>()
+
+        if (directUrl != null) {
+            targetUrl = directUrl
+            sources.add(
+                com.example.domain.model.SourceLink(
+                    title = "Source Link for NotebookLM",
+                    url = directUrl,
+                    snippet = "Ready to add as a source in NotebookLM Audio Overview"
+                )
+            )
+        } else {
+            val ranked = YouTubeResultParser.rankBestVideos(topicOrUrl, YouTubeResultParser.searchLive(topicOrUrl, limit = 6))
+            pickedVideo = ranked.firstOrNull()
+            targetUrl = pickedVideo?.url.orEmpty()
+            sources.addAll(YouTubeResultParser.toSourceLinks(ranked.take(3)))
+        }
+
+        if (targetUrl.isNotBlank()) {
+            runCatching {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("NotebookLM Source URL", targetUrl))
+            }
+        }
+
+        // Discover NotebookLM dynamically from connected apps or installed launcher apps
+        val notebookPkg = findInstalledPackageByHints(listOf("notebooklm", "notebook lm", "tailwind"))
+        var handoffNote = "NotebookLM app is not installed on this device, so I generated an instant in-app Audio Overview below."
+        if (notebookPkg != null && targetUrl.isNotBlank()) {
+            val shared = tryShareToPackage(notebookPkg, targetUrl)
+            handoffNote = if (shared) {
+                "Shared the source link directly to NotebookLM (and copied it to clipboard). Tap Audio Overview inside NotebookLM for Google's two-host podcast."
+            } else {
+                val launched = runCatching {
+                    context.packageManager.getLaunchIntentForPackage(notebookPkg)?.let {
+                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(it)
+                        true
+                    } ?: false
+                }.getOrDefault(false)
+                if (launched) {
+                    "Copied the video link to clipboard and opened NotebookLM. Paste it as a source and tap Audio Overview."
+                } else {
+                    "Copied the video link to clipboard. Paste it into NotebookLM for Audio Overview."
+                }
+            }
+        }
+
+        val facts = buildString {
+            appendLine("NotebookLM Audio Overview request for: \"$topicOrUrl\"")
+            if (pickedVideo != null) {
+                appendLine("Selected best YouTube video:")
+                appendLine("- Title: ${pickedVideo.title}")
+                appendLine("- Channel: ${pickedVideo.channel}")
+                if (pickedVideo.viewCountText.isNotBlank()) appendLine("- Views: ${pickedVideo.viewCountText}")
+                appendLine("- Duration: ${pickedVideo.durationText}")
+            }
+            if (targetUrl.isNotBlank()) appendLine("- Source URL: $targetUrl")
+            appendLine("App handoff status: $handoffNote")
+        }
+
+        ToolExecutionResult(
+            toolId = id,
+            success = true,
+            summary = if (pickedVideo != null) {
+                "Found \"${pickedVideo.title}\" for NotebookLM Audio Overview. $handoffNote"
+            } else {
+                handoffNote
+            },
+            factualData = facts,
+            sources = sources
+        )
+    }
+
+    private suspend fun handleChatGptImage(rawPrompt: String): ToolExecutionResult = withContext(Dispatchers.IO) {
+        val prompt = rawPrompt.trim()
+        if (prompt.isBlank()) {
+            return@withContext clarificationResult("Which image would you like me to generate with ChatGPT?")
+        }
+
+        // 1. Direct OpenAI/ChatGPT Images API (fully automatic in-chat image display when OPENAI_API_KEY is configured)
+        if (OpenAiImageGenerator.isConfigured()) {
+            when (val res = OpenAiImageGenerator.generate(context, prompt)) {
+                is GeneratedImageResult.Success -> {
+                    return@withContext ToolExecutionResult(
+                        toolId = id,
+                        success = true,
+                        summary = "Generated image via ChatGPT/OpenAI (${res.modelUsed}) for \"$prompt\".",
+                        factualData = "ChatGPT image generation succeeded.\nModel: ${res.modelUsed}\nPrompt: $prompt\nRevised prompt: ${res.revisedPrompt}\nThe image is displayed directly in the chat bubble with Save and Share buttons.",
+                        imagePath = res.filePath
+                    )
+                }
+                is GeneratedImageResult.Error -> {
+                    val handoff = launchChatGptImageHandoff(prompt)
+                    return@withContext ToolExecutionResult(
+                        toolId = id,
+                        success = false,
+                        summary = "OpenAI API failed (${res.message}). $handoff",
+                        factualData = "ChatGPT image handoff status: API error (${res.message}). Fallback: $handoff",
+                        errorMessage = res.message
+                    )
+                }
+                is GeneratedImageResult.NotConfigured -> Unit
+            }
+        }
+
+        // 2. Fallback: automatically copy formatted prompt & open installed ChatGPT app via Android share intent
+        val handoff = launchChatGptImageHandoff(prompt)
+        ToolExecutionResult(
+            toolId = id,
+            success = true,
+            summary = handoff,
+            factualData = "ChatGPT image generation request for \"$prompt\".\nStatus: $handoff\nImportant limitation: The ChatGPT Android app does not let other apps silently pull a generated image back automatically. Share the finished image from ChatGPT → NOVA AI to show it right here in chat, or configure OPENAI_API_KEY in the AI Studio Secrets panel for automatic in-chat generation."
+        )
+    }
+
+    private suspend fun launchChatGptImageHandoff(prompt: String): String {
+        val formattedPrompt = "Generate an image of: $prompt"
+        runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("ChatGPT Image Prompt", formattedPrompt))
+        }
+        val chatGptPkg = findInstalledPackageByHints(listOf("com.openai.chatgpt", "chatgpt", "openai"))
+        if (chatGptPkg != null) {
+            if (tryShareToPackage(chatGptPkg, formattedPrompt)) {
+                return "Sent your image prompt directly to ChatGPT (and copied it to clipboard). When ChatGPT finishes generating, tap Share → NOVA AI to display the image here automatically."
+            }
+            val launched = runCatching {
+                context.packageManager.getLaunchIntentForPackage(chatGptPkg)?.let {
+                    it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(it)
+                    true
+                } ?: false
+            }.getOrDefault(false)
+            if (launched) {
+                return "Copied your image prompt and opened ChatGPT. Paste it to generate, then tap Share → NOVA AI to display the image here."
+            }
+        }
+        return "Copied your image prompt to clipboard. Install ChatGPT or add OPENAI_API_KEY in AI Studio Secrets for automatic in-chat image generation."
+    }
+
+    private suspend fun findInstalledPackageByHints(hints: List<String>): String? {
+        val connected = repository.getConnectedApps()
+        connected.firstOrNull { app ->
+            hints.any { h ->
+                app.appName.contains(h, true) || app.packageName.contains(h, true) || app.alias.contains(h, true)
+            }
+        }?.let { return it.packageName }
+
+        val pm = context.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_LAUNCHER) }
+        val resolved = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, 0)
+            }
+        }.getOrDefault(emptyList())
+
+        return resolved.firstOrNull { info ->
+            val pkg = info.activityInfo.packageName
+            val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault("")
+            hints.any { h -> label.contains(h, true) || pkg.contains(h, true) }
+        }?.activityInfo?.packageName
+    }
+
+    private fun tryShareToPackage(pkg: String, text: String): Boolean {
         return try {
             val sendIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_TEXT, text)
-                if (targetApp != null) setPackage(targetApp.packageName)
+                setPackage(pkg)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            if (targetApp != null && sendIntent.resolveActivity(context.packageManager) != null) {
+            if (sendIntent.resolveActivity(context.packageManager) != null) {
                 context.startActivity(sendIntent)
-                ToolExecutionResult(toolId = id, success = true, summary = "Shared your message to ${targetApp.appName}.", factualData = "ACTION_SEND to ${targetApp.appName}.")
+                true
             } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private suspend fun handleShareToConnectedApp(appNameHint: String, text: String): ToolExecutionResult {
+        if (text.isBlank()) return clarificationResult("What text would you like to send or share?")
+        val connected = repository.getConnectedApps()
+        val connectedTarget = connected.firstOrNull {
+            appNameHint.isNotBlank() && (
+                it.appName.contains(appNameHint, true) ||
+                    (it.alias.isNotBlank() && it.alias.contains(appNameHint, true)) ||
+                    it.packageName.equals(appNameHint, true)
+                )
+        }
+        val targetPkg = connectedTarget?.packageName
+            ?: if (appNameHint.isNotBlank()) findInstalledPackageByHints(listOf(appNameHint)) else null
+        val displayTarget = connectedTarget?.appName ?: appNameHint.ifBlank { "app" }
+
+        return try {
+            if (targetPkg != null && tryShareToPackage(targetPkg, text)) {
+                ToolExecutionResult(
+                    toolId = id,
+                    success = true,
+                    summary = "Sent your content directly to $displayTarget.",
+                    factualData = "ACTION_SEND to $displayTarget ($targetPkg)."
+                )
+            } else {
+                runCatching {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("NOVA Shared Text", text))
+                }
                 val chooser = Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TEXT, text)
-                }, "Send with app").apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                }, "Send with $displayTarget").apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
                 context.startActivity(chooser)
-                ToolExecutionResult(toolId = id, success = true, summary = "Opened share sheet to send your content to any app.", factualData = "Share sheet opened.")
+                ToolExecutionResult(
+                    toolId = id,
+                    success = true,
+                    summary = "Copied and opened share menu for $displayTarget.",
+                    factualData = "Copied text and opened Android share sheet."
+                )
             }
         } catch (e: Exception) {
             ToolExecutionResult(toolId = id, success = false, summary = "Could not share content: ${e.localizedMessage}", errorMessage = e.localizedMessage)
