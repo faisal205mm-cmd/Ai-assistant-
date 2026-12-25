@@ -152,11 +152,15 @@ object SpeechTextProcessor {
 
 /**
  * Picks the strongest transcript from Android SpeechRecognizer's N-best hypotheses.
- * When #1 is slightly misheard but #2/#3 cleanly matches a stop command or device action
- * (and has acceptable confidence), that command match wins.
+ * When #1 is slightly misheard but #2/#3 cleanly matches a stop command, device action,
+ * or saved WhatsApp/Phone contact name (and has acceptable confidence), that match wins.
  */
 object SpeechMatchSelector {
-    fun pickBest(matches: List<String>, confidenceScores: FloatArray? = null): String {
+    fun pickBest(
+        matches: List<String>,
+        confidenceScores: FloatArray? = null,
+        contactNames: List<String> = emptyList()
+    ): String {
         val cleaned = matches
             .mapIndexed { idx, raw ->
                 Triple(
@@ -169,29 +173,41 @@ object SpeechMatchSelector {
 
         if (cleaned.isEmpty()) return ""
         val top = cleaned.first()
-
-        // If #1 is already a valid stop phrase or clear local command, keep it
-        if (VoiceStopCommandDetector.isStopCommand(top.second) ||
+        val topConfidence = top.third
+        val topIsCommand = VoiceStopCommandDetector.isStopCommand(top.second) ||
             VoiceCommandRouter.parse(top.second) != null
-        ) {
+        val topContactScore = if (contactNames.isNotEmpty()) {
+            com.example.tools.ContactMatcher.bestContactHitInUtterance(top.second, contactNames)
+        } else 0f
+
+        // If #1 is already a valid stop phrase or clear command with strong contact match, keep it
+        if (topIsCommand && (contactNames.isEmpty() || topContactScore >= 0.88f)) {
             return top.second
         }
 
-        // Check runner-up candidates (up to index 3) for a confident stop/command match
-        val topConfidence = top.third
-        for (candidate in cleaned.drop(1).take(3)) {
+        // Check runner-up candidates (up to index 4) for a confident command or stronger saved-contact match
+        for (candidate in cleaned.drop(1).take(4)) {
             val confidenceOk = candidate.third < 0f ||
                 topConfidence < 0f ||
-                candidate.third >= 0.55f ||
-                (topConfidence - candidate.third) <= 0.25f
+                candidate.third >= 0.50f ||
+                (topConfidence - candidate.third) <= 0.30f
             if (!confidenceOk) continue
 
-            if (VoiceStopCommandDetector.isStopCommand(candidate.second) ||
+            val candIsCommand = VoiceStopCommandDetector.isStopCommand(candidate.second) ||
                 VoiceCommandRouter.parse(candidate.second) != null
-            ) {
+            val candContactScore = if (contactNames.isNotEmpty()) {
+                com.example.tools.ContactMatcher.bestContactHitInUtterance(candidate.second, contactNames)
+            } else 0f
+
+            if (!topIsCommand && candIsCommand) {
+                return candidate.second
+            }
+            if (candContactScore >= 0.84f && candContactScore > topContactScore + 0.03f) {
                 return candidate.second
             }
         }
+
+        if (topIsCommand) return top.second
 
         // Otherwise pick highest confidence if scores are valid and meaningfully higher than #1
         val bestScored = cleaned.filter { it.third >= 0f }.maxByOrNull { it.third }

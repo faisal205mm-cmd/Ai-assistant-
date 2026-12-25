@@ -24,6 +24,7 @@ import java.io.InputStream
 import java.util.concurrent.TimeUnit
 
 private const val OPENAI_IMAGES_ENDPOINT = "https://api.openai.com/v1/images/generations"
+private const val OPENAI_MODELS_ENDPOINT = "https://api.openai.com/v1/models"
 private const val PLACEHOLDER_KEY = "OPENAI_API_KEY_DEFAULT_VALUE"
 private const val GENERATED_IMAGES_DIR = "generated_images"
 private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -41,10 +42,14 @@ sealed interface GeneratedImageResult {
 }
 
 /**
- * Handles official OpenAI/ChatGPT image generation (when OPENAI_API_KEY is configured via
- * BuildConfig / AI Studio Secrets) plus zero-permission local storage, sharing, and gallery export.
+ * Handles official OpenAI/ChatGPT image generation (using the user's encrypted OpenAI key from
+ * Settings first, falling back to BuildConfig.OPENAI_API_KEY / AI Studio Secrets) plus
+ * zero-permission local storage, sharing, and gallery export.
  */
 object OpenAiImageGenerator {
+
+    @Volatile
+    var customKeyProvider: (() -> String?)? = null
 
     // Intentionally omits logging interceptors so Authorization headers are never logged.
     private val httpClient: OkHttpClient by lazy {
@@ -60,7 +65,51 @@ object OpenAiImageGenerator {
         return cleaned.isNotEmpty() && cleaned != PLACEHOLDER_KEY && cleaned.length >= 16
     }
 
-    fun isConfigured(): Boolean = isKeyUsable(runCatching { BuildConfig.OPENAI_API_KEY }.getOrNull())
+    private fun resolveApiKey(): String? {
+        val userKey = customKeyProvider?.invoke()?.trim()
+        if (isKeyUsable(userKey)) return userKey
+        val buildKey = runCatching { BuildConfig.OPENAI_API_KEY }.getOrNull()?.trim()
+        return if (isKeyUsable(buildKey)) buildKey else null
+    }
+
+    fun isConfigured(): Boolean = resolveApiKey() != null
+
+    /**
+     * Verifies an OpenAI API key safely against GET /v1/models without exposing or logging the key.
+     */
+    suspend fun testApiKey(rawKey: String): Result<String> = withContext(Dispatchers.IO) {
+        val key = rawKey.trim()
+        if (!isKeyUsable(key)) {
+            return@withContext Result.failure(IllegalArgumentException("Enter a valid OpenAI API key starting with sk-."))
+        }
+        return@withContext try {
+            val request = Request.Builder()
+                .url(OPENAI_MODELS_ENDPOINT)
+                .header("Authorization", "Bearer $key")
+                .get()
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                when (response.code) {
+                    in 200..299 -> Result.success("OpenAI API key verified and ready for ChatGPT images.")
+                    401 -> Result.failure(IllegalStateException("Invalid OpenAI API key (401 Unauthorized)."))
+                    403 -> Result.failure(IllegalStateException("OpenAI API key was denied access (403 Forbidden)."))
+                    429 -> Result.failure(IllegalStateException("OpenAI quota or rate limit reached (429)."))
+                    else -> {
+                        val raw = response.body?.string().orEmpty()
+                        val msg = runCatching {
+                            JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty()
+                        }.getOrDefault("").replace(key, "[REDACTED]")
+                        Result.failure(
+                            IllegalStateException(msg.ifBlank { "OpenAI verification failed (HTTP ${response.code})." })
+                        )
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            val safe = e.localizedMessage?.replace(key, "[REDACTED]") ?: "Network error while verifying OpenAI key."
+            Result.failure(IllegalStateException(safe))
+        }
+    }
 
     private fun ensureImagesDir(context: Context): File {
         val dir = File(context.filesDir, GENERATED_IMAGES_DIR)
@@ -69,8 +118,7 @@ object OpenAiImageGenerator {
     }
 
     suspend fun generate(context: Context, prompt: String): GeneratedImageResult = withContext(Dispatchers.IO) {
-        val apiKey = runCatching { BuildConfig.OPENAI_API_KEY }.getOrNull()?.trim().orEmpty()
-        if (!isKeyUsable(apiKey)) return@withContext GeneratedImageResult.NotConfigured
+        val apiKey = resolveApiKey() ?: return@withContext GeneratedImageResult.NotConfigured
 
         val cleanPrompt = prompt.trim()
         if (cleanPrompt.isBlank()) {

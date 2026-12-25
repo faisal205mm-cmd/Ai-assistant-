@@ -14,9 +14,13 @@ import com.example.core.NovaConstants
 import com.example.domain.engine.BilingualDateParser
 import com.example.domain.engine.LanguageDetector
 import com.example.domain.engine.SafeExpressionEvaluator
+import com.example.domain.engine.ConfirmationVerdict
 import com.example.domain.engine.VoiceCommandRouter
+import com.example.domain.engine.VoiceConfirmationDetector
 import com.example.domain.engine.VoiceStopCommandDetector
 import com.example.core.ConnectedAppDataHelper
+import com.example.tools.AppActionTool
+import com.example.tools.ContactMatch
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.ConnectedApp
 import com.example.domain.model.ConnectedAppEvent
@@ -33,6 +37,10 @@ import com.example.domain.model.SettingShortcut
 import com.example.domain.model.SourceLink
 import com.example.domain.model.ToolExecutionResult
 import com.example.domain.model.VoiceOption
+import com.example.voice.ActiveVoiceEngine
+import com.example.voice.LiveConnectionState
+import com.example.voice.VoiceRouteMode
+import com.example.voice.VoiceSessionState
 import com.example.workers.ReminderScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -62,6 +70,8 @@ data class AssistantUiState(
     val toastMessage: String? = null,
     val pendingConfirmation: PendingConfirmation? = null,
     val requestContactsPermission: Boolean = false,
+    val requestCallPhonePermission: Boolean = false,
+    val requestSendSmsPermission: Boolean = false,
     val lastWebSearchResult: ToolExecutionResult? = null,
     val isWebSearching: Boolean = false,
     val lastCalcOutput: String = "",
@@ -76,6 +86,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = app.repository
     private val gemini = app.geminiService
     private val voice = app.voiceEngine
+    private val voiceOrchestrator = app.voiceOrchestrator
     private val wakeWord = app.wakeWordEngine
     private val tools = app.toolRegistry
 
@@ -114,11 +125,14 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     val isListening: StateFlow<Boolean> = voice.isListening
     val isSpeaking: StateFlow<Boolean> = voice.isSpeaking
-    val audioLevel: StateFlow<Float> = voice.audioLevel
+    val audioLevel: StateFlow<Float> = voiceOrchestrator.unifiedAudioLevel
     val partialTranscript: StateFlow<String> = voice.partialTranscript
     val availableVoices: StateFlow<List<VoiceOption>> = voice.availableVoices
     val ttsReady: StateFlow<Boolean> = voice.ttsReady
-    val activeTtsEngineName: StateFlow<String> = voice.activeEngineName
+    val activeTtsEngineName: StateFlow<String> = voiceOrchestrator.activeEngineLabel
+    val voiceSessionState: StateFlow<VoiceSessionState> = voiceOrchestrator.sessionState
+    val activeVoiceEngine: StateFlow<ActiveVoiceEngine> = voiceOrchestrator.activeEngine
+    val liveConnectionState: StateFlow<LiveConnectionState> = voiceOrchestrator.liveConnectionState
     val hasBanglaVoice: StateFlow<Boolean> = voice.hasBanglaVoice
     val wakeWordActive: StateFlow<Boolean> = wakeWord.isActive
     val wakeWordStatus: StateFlow<String> = wakeWord.statusMessage
@@ -139,6 +153,18 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _apiKeyFeedback = MutableStateFlow<Pair<Boolean, String>?>(null)
     val apiKeyFeedback: StateFlow<Pair<Boolean, String>?> = _apiKeyFeedback.asStateFlow()
 
+    private val _hasOpenAiApiKey = MutableStateFlow(apiKeyStore.hasOpenAiApiKey())
+    val hasOpenAiApiKey: StateFlow<Boolean> = _hasOpenAiApiKey.asStateFlow()
+
+    private val _openAiApiKeyMask = MutableStateFlow(apiKeyStore.openAiMaskedPreview())
+    val openAiApiKeyMask: StateFlow<String> = _openAiApiKeyMask.asStateFlow()
+
+    private val _isTestingOpenAiKey = MutableStateFlow(false)
+    val isTestingOpenAiKey: StateFlow<Boolean> = _isTestingOpenAiKey.asStateFlow()
+
+    private val _openAiKeyFeedback = MutableStateFlow<Pair<Boolean, String>?>(null)
+    val openAiKeyFeedback: StateFlow<Pair<Boolean, String>?> = _openAiKeyFeedback.asStateFlow()
+
     private val _voiceAgentActive = MutableStateFlow(false)
     val voiceAgentActive: StateFlow<Boolean> = _voiceAgentActive.asStateFlow()
 
@@ -147,11 +173,144 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private var activeJob: Job? = null
     private var restartListenJob: Job? = null
     private var consecutiveMicErrors = 0
+    private var confirmRetryCount = 0
+    private var pendingChoiceCandidates: List<ContactMatch> = emptyList()
+    private var pendingChoiceContext: Triple<Long, String, Map<String, String>>? = null
+    private var pendingMessageDraft: Triple<Long, String, Map<String, String>>? = null
+    private var pendingActionAfterPermission: PendingConfirmation? = null
+    private var pendingContactCommandAfterGrant: Triple<Long, String, Map<String, String>>? = null
+    private var askedCallPermThisSession = false
+    private var askedSmsPermThisSession = false
 
     init {
         refreshInstalledApps()
+        refreshContactHints()
+
+        // Bridge validated Gemini Live sensitive actions (app launch / settings) into confirmation UI
+        voiceOrchestrator.setOnSensitiveActionListener { toolId, args, label ->
+            val currentSettings = settings.value
+            val spoken = "$label করব? হ্যাঁ বললে করব, না বললে বাতিল হবে।"
+            confirmRetryCount = 0
+            _uiState.value = _uiState.value.copy(
+                orbState = OrbState.SPEAKING,
+                statusText = "Confirm action · Say হ্যাঁ or না",
+                pendingConfirmation = PendingConfirmation(
+                    title = label,
+                    message = "Gemini Live requested $label. Say \"হ্যাঁ / Yes\" to proceed or \"না / No\" to cancel.",
+                    toolId = toolId,
+                    arguments = args,
+                    actionLabel = label,
+                    voicePrompt = spoken,
+                    isListeningForVoiceConfirm = true
+                )
+            )
+            voiceOrchestrator.speakExactText(
+                text = spoken,
+                wantsBangla = true,
+                settings = currentSettings,
+                routeMode = VoiceRouteMode.TTS_EXACT_ANNOUNCEMENT,
+                onDone = {
+                    if (_uiState.value.pendingConfirmation != null) {
+                        listenForSpokenConfirmation()
+                    }
+                }
+            )
+        }
+
+        // Reflect Gemini Live real-time state into the existing orb UI cleanly
+        viewModelScope.launch {
+            voiceOrchestrator.sessionState.collect { state ->
+                if (!voiceOrchestrator.isLiveConversationActive.value &&
+                    state !is VoiceSessionState.Connecting
+                ) return@collect
+                when (state) {
+                    is VoiceSessionState.Connecting -> _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.THINKING,
+                        statusText = state.detail
+                    )
+                    is VoiceSessionState.Listening -> _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.LISTENING,
+                        statusText = "Gemini Live active · Speak naturally (tap Stop to end)"
+                    )
+                    is VoiceSessionState.Thinking -> _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.THINKING,
+                        statusText = state.detail
+                    )
+                    is VoiceSessionState.Speaking -> _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.SPEAKING,
+                        statusText = "${state.label} · Speak or tap Stop to interrupt"
+                    )
+                    is VoiceSessionState.Reconnecting -> _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.THINKING,
+                        statusText = "Reconnecting Gemini Live (${state.attempt}/${state.maxAttempts})..."
+                    )
+                    is VoiceSessionState.Interrupted -> _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.LISTENING,
+                        statusText = "Interrupted · Listening..."
+                    )
+                    else -> Unit
+                }
+            }
+        }
+
+        // Mirror Gemini Live bidirectional transcripts into the active UI bubble
+        viewModelScope.launch {
+            voiceOrchestrator.liveTranscripts.collect { event ->
+                if (event.interrupted) {
+                    _uiState.value = _uiState.value.copy(streamingReply = "")
+                    return@collect
+                }
+                event.inputText?.let { input ->
+                    _uiState.value = _uiState.value.copy(lastUserUtterance = input)
+                }
+                event.outputText?.let { out ->
+                    val merged = (_uiState.value.streamingReply + out).trim()
+                    _uiState.value = _uiState.value.copy(streamingReply = merged)
+                }
+                if (event.turnComplete) {
+                    val userText = _uiState.value.lastUserUtterance.trim()
+                    val assistantText = _uiState.value.streamingReply.trim()
+                    if (settings.value.keepTranscriptHistory && (userText.isNotBlank() || assistantText.isNotBlank())) {
+                        val convId = _activeConversationId.value ?: repository.createConversation(
+                            userText.ifBlank { assistantText }.take(44)
+                        ).also { _activeConversationId.value = it }
+                        if (userText.isNotBlank()) {
+                            repository.addMessage(convId, "user", userText, LanguageDetector.detectLanguage(userText, settings.value.languageMode))
+                        }
+                        if (assistantText.isNotBlank()) {
+                            repository.addMessage(convId, "assistant", assistantText, LanguageDetector.detectLanguage(assistantText, settings.value.languageMode))
+                        }
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            voiceOrchestrator.audioOutputManager.isPlaying.collect { playing ->
+                if (voiceOrchestrator.isLiveConversationActive.value) return@collect
+                if (playing && _uiState.value.orbState != OrbState.LISTENING) {
+                    _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.SPEAKING,
+                        statusText = if (_voiceAgentActive.value) {
+                            "${voiceOrchestrator.activeEngineLabel.value} · Will listen again after"
+                        } else {
+                            "${voiceOrchestrator.activeEngineLabel.value} · Tap Stop to interrupt"
+                        }
+                    )
+                } else if (!playing && _uiState.value.orbState == OrbState.SPEAKING && !voice.isSpeaking.value) {
+                    if (!_voiceAgentActive.value) {
+                        _uiState.value = _uiState.value.copy(
+                            orbState = OrbState.IDLE,
+                            statusText = "Ready · Tap the orb or speak"
+                        )
+                    }
+                }
+            }
+        }
+
         viewModelScope.launch {
             voice.isSpeaking.collect { speaking ->
+                if (voiceOrchestrator.isLiveConversationActive.value) return@collect
                 if (speaking && _uiState.value.orbState != OrbState.LISTENING) {
                     _uiState.value = _uiState.value.copy(
                         orbState = OrbState.SPEAKING,
@@ -161,7 +320,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                             "Speaking · Tap Stop to interrupt"
                         }
                     )
-                } else if (!speaking && _uiState.value.orbState == OrbState.SPEAKING) {
+                } else if (!speaking && _uiState.value.orbState == OrbState.SPEAKING &&
+                    !voiceOrchestrator.audioOutputManager.isPlaying.value
+                ) {
                     if (!_voiceAgentActive.value) {
                         _uiState.value = _uiState.value.copy(
                             orbState = OrbState.IDLE,
@@ -220,7 +381,29 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     fun startVoiceListening() {
         _voiceAgentActive.value = true
         consecutiveMicErrors = 0
-        listenForNextTurn()
+        restartListenJob?.cancel()
+        activeJob?.cancel()
+
+        viewModelScope.launch {
+            val connectedLabels = repository.getConnectedApps().map {
+                if (it.alias.isNotBlank()) "${it.appName} (${it.alias})" else it.appName
+            }
+            voiceOrchestrator.startLiveConversation(
+                settings = settings.value,
+                connectedAppNames = connectedLabels,
+                onLiveStarted = {
+                    consecutiveMicErrors = 0
+                },
+                onFallbackToStandardVoice = { reason ->
+                    if (_voiceAgentActive.value) {
+                        _uiState.value = _uiState.value.copy(
+                            statusText = "$reason · Listening..."
+                        )
+                        listenForNextTurn()
+                    }
+                }
+            )
+        }
     }
 
     private fun listenForNextTurn() {
@@ -304,10 +487,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             activeToolBanner = null
         )
         if (settings.value.autoSpeakReplies) {
-            voice.speak(
+            voiceOrchestrator.speakExactText(
                 text = bye,
-                detectedLanguage = if (isBangla) "bn" else "en",
-                settings = settings.value
+                wantsBangla = isBangla,
+                settings = settings.value,
+                routeMode = VoiceRouteMode.TTS_EXACT_ANNOUNCEMENT
             )
         }
     }
@@ -333,13 +517,93 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         restartListenJob = null
         activeJob?.cancel()
         activeJob = null
+        clearPendingVoiceSlots()
         _voiceAgentActive.value = false
-        voice.interrupt()
+        voiceOrchestrator.stopAll()
         _uiState.value = _uiState.value.copy(
             orbState = OrbState.IDLE,
             statusText = "Stopped · Tap the orb to start Voice Agent",
-            activeToolBanner = null
+            activeToolBanner = null,
+            pendingConfirmation = null
         )
+    }
+
+    fun onAppBackgrounded() {
+        if (voiceOrchestrator.isLiveConversationActive.value) {
+            _voiceAgentActive.value = false
+            voiceOrchestrator.onAppBackgrounded()
+            _uiState.value = _uiState.value.copy(
+                orbState = OrbState.IDLE,
+                statusText = "Paused in background · Tap the orb to resume"
+            )
+        }
+    }
+
+    fun onAppForegrounded() {
+        voiceOrchestrator.onAppForegrounded()
+    }
+
+    private fun clearPendingVoiceSlots() {
+        pendingChoiceCandidates = emptyList()
+        pendingChoiceContext = null
+        pendingMessageDraft = null
+        confirmRetryCount = 0
+    }
+
+    fun refreshContactHints() {
+        if (!app.appActionTool.hasContactsPermission()) return
+        viewModelScope.launch {
+            runCatching {
+                val names = app.appActionTool.getTopContactNamesForSpeechBiasing(50)
+                voice.setDynamicContactHints(names)
+            }
+        }
+    }
+
+    fun onContactsPermissionGranted() {
+        app.appActionTool.invalidateContactCache()
+        refreshContactHints()
+        val deferred = pendingContactCommandAfterGrant
+        pendingContactCommandAfterGrant = null
+        if (deferred != null) {
+            val (convId, label, args) = deferred
+            viewModelScope.launch {
+                dispatchAppActionOrConfirm(
+                    convId = convId,
+                    toolId = "app_action",
+                    args = args,
+                    label = label,
+                    userText = args["query"].orEmpty(),
+                    history = emptyList(),
+                    memories = emptyList(),
+                    detectedLang = settings.value.languageMode.code,
+                    currentSettings = settings.value,
+                    suggestedMemory = null
+                )
+            }
+        }
+    }
+
+    fun onCallPhonePermissionResult(granted: Boolean) {
+        val pending = pendingActionAfterPermission
+        pendingActionAfterPermission = null
+        if (pending != null) {
+            executeConfirmedAction(pending)
+        }
+        if (granted) {
+            showToast("Direct calling enabled")
+        }
+    }
+
+    fun onSendSmsPermissionResult(granted: Boolean) {
+        val pending = pendingActionAfterPermission
+        pendingActionAfterPermission = null
+        if (pending != null) {
+            executeConfirmedAction(pending)
+        }
+        if (granted) {
+            showToast("Direct SMS sending enabled")
+        }
     }
 
     fun replayMessage(message: ChatMessage) {
@@ -347,10 +611,16 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         restartListenJob?.cancel()
         val currentSettings = settings.value
         val msgLang = LanguageDetector.detectLanguage(message.content, currentSettings.languageMode)
-        voice.speak(
+        val wantsBangla = msgLang == "bn" || msgLang == "mixed" || currentSettings.languageMode.code == "bn"
+        voiceOrchestrator.speakExactText(
             text = message.content,
-            detectedLanguage = msgLang,
+            wantsBangla = wantsBangla,
             settings = currentSettings,
+            routeMode = if (voiceOrchestrator.fallbackManager.isLongFormText(message.content)) {
+                VoiceRouteMode.TTS_LONG_FORM
+            } else {
+                VoiceRouteMode.TTS_EXACT_ANNOUNCEMENT
+            },
             onDone = {
                 if (_voiceAgentActive.value) scheduleNextVoiceTurn(450L)
             },
@@ -608,20 +878,62 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         suggestedMemory: String?
     ) {
         val actionType = args["actionType"].orEmpty()
-        // Auto-prompt Contacts permission immediately when a contact-lookup command lacks permission
-        val needsContacts = toolId == "app_action" &&
-            actionType in listOf("whatsapp_call", "whatsapp_message", "phone_call", "sms") &&
-            args["contact"].orEmpty().isNotBlank() &&
-            !com.example.tools.PhoneNumberNormalizer.looksLikePhoneNumber(args["contact"].orEmpty()) &&
-            !app.appActionTool.hasContactsPermission()
+        val isContactAction = toolId == "app_action" &&
+            actionType in listOf("whatsapp_call", "whatsapp_message", "phone_call", "sms")
+        val rawContact = args["contact"].orEmpty().trim()
+        val preferWhatsApp = actionType.startsWith("whatsapp_")
 
-        if (needsContacts) {
-            _uiState.value = _uiState.value.copy(
-                orbState = OrbState.IDLE,
-                statusText = "Contacts permission needed to find \"${args["contact"]}\"",
-                requestContactsPermission = true
-            )
-            return
+        if (isContactAction && rawContact.isNotBlank()) {
+            // Auto-prompt Contacts permission if missing (and remember command to auto-resume on grant)
+            if (!com.example.tools.PhoneNumberNormalizer.looksLikePhoneNumber(rawContact) &&
+                !app.appActionTool.hasContactsPermission()
+            ) {
+                pendingContactCommandAfterGrant = Triple(convId, label, args)
+                _uiState.value = _uiState.value.copy(
+                    orbState = OrbState.IDLE,
+                    statusText = "Contacts permission needed to find \"$rawContact\"",
+                    requestContactsPermission = true
+                )
+                return
+            }
+
+            when (val res = app.appActionTool.resolveRecipientForVoiceFlow(rawContact, preferWhatsApp)) {
+                is AppActionTool.RecipientResolution.Resolved -> {
+                    val resolvedArgs = args + mapOf(
+                        "contact" to res.phoneNumber,
+                        "displayName" to res.displayName
+                    )
+                    // Slot filling: if user asked to send SMS / WhatsApp msg without saying message text
+                    val msgBody = args["message"].orEmpty().trim()
+                    if (actionType in listOf("whatsapp_message", "sms") && msgBody.isBlank()) {
+                        promptForMessageBodyByVoice(convId, label, resolvedArgs, res.displayName, actionType, currentSettings)
+                        return
+                    }
+                    startSpokenConfirmation(convId, toolId, resolvedArgs, label, res.displayName, currentSettings)
+                    return
+                }
+                is AppActionTool.RecipientResolution.Multiple -> {
+                    promptForContactChoiceByVoice(convId, label, args, rawContact, res.candidates, currentSettings)
+                    return
+                }
+                is AppActionTool.RecipientResolution.NotFound -> {
+                    finalizeAssistantReply(convId, res.reason, "bn", toolId, emptyList(), currentSettings, suggestedMemory)
+                    return
+                }
+                is AppActionTool.RecipientResolution.NeedsPermission -> {
+                    pendingContactCommandAfterGrant = Triple(convId, label, args)
+                    _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.IDLE,
+                        statusText = "Contacts permission needed to find \"$rawContact\"",
+                        requestContactsPermission = true
+                    )
+                    return
+                }
+                is AppActionTool.RecipientResolution.Missing -> {
+                    finalizeAssistantReply(convId, res.reason, "bn", toolId, emptyList(), currentSettings, suggestedMemory)
+                    return
+                }
+            }
         }
 
         // Skip confirmation popup for read-only search / ranking / NotebookLM / ChatGPT image / instant device_assistant actions
@@ -636,21 +948,41 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     append("Action: $label")
                     args["contact"]?.takeIf { it.isNotBlank() }?.let { append("\nTo: $it") }
                     args["message"]?.takeIf { it.isNotBlank() }?.let { append("\nContent: \"$it\"") }
-                    append("\n\nNOVA AI will open the app pre-filled for your final tap.")
+                    append("\n\nSay \"হ্যাঁ / Yes\" to proceed or \"না / No\" to cancel.")
                 }
             } else {
-                "NOVA AI wants to execute $label for \"${args["query"]}\". Proceed?"
+                "NOVA AI wants to execute $label for \"${args["query"]}\". Say \"হ্যাঁ / Yes\" to proceed or \"না / No\" to cancel."
             }
+            val spoken = "$label করব? হ্যাঁ বললে করব, না বললে বাতিল হবে।"
+            confirmRetryCount = 0
             _uiState.value = _uiState.value.copy(
-                orbState = OrbState.IDLE,
-                statusText = "Waiting for your confirmation",
+                orbState = OrbState.SPEAKING,
+                statusText = "Asking for voice permission...",
                 pendingConfirmation = PendingConfirmation(
                     title = label,
                     message = detail,
                     toolId = toolId,
                     arguments = args,
-                    actionLabel = label
+                    actionLabel = label,
+                    voicePrompt = spoken,
+                    isListeningForVoiceConfirm = true
                 )
+            )
+            voiceOrchestrator.speakExactText(
+                text = spoken,
+                wantsBangla = true,
+                settings = currentSettings,
+                routeMode = VoiceRouteMode.TTS_EXACT_ANNOUNCEMENT,
+                onDone = {
+                    if (_uiState.value.pendingConfirmation != null) {
+                        listenForSpokenConfirmation()
+                    }
+                },
+                onError = {
+                    if (_uiState.value.pendingConfirmation != null) {
+                        listenForSpokenConfirmation()
+                    }
+                }
             )
             return
         }
@@ -658,22 +990,366 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         executePlannedToolAndSynthesize(convId, userText, history, memories, toolId, args, detectedLang, currentSettings, suggestedMemory)
     }
 
+    private fun startSpokenConfirmation(
+        convId: Long,
+        toolId: String,
+        resolvedArgs: Map<String, String>,
+        label: String,
+        displayName: String,
+        currentSettings: NovaSettings
+    ) {
+        val actionType = resolvedArgs["actionType"].orEmpty()
+        val msg = resolvedArgs["message"].orEmpty().trim()
+        val isVideo = resolvedArgs["callMode"].equals("video", ignoreCase = true)
+        val number = resolvedArgs["contact"].orEmpty()
+
+        val spokenPrompt = when (actionType) {
+            "phone_call" -> "$displayName-কে ফোন কল করব? হ্যাঁ বললে এখনই কল যাবে, না বললে বাতিল হবে।"
+            "whatsapp_call" -> "$displayName-কে হোয়াটসঅ্যাপ ${if (isVideo) "ভিডিও" else "ভয়েস"} কল করব? হ্যাঁ বলুন।"
+            "sms" -> "$displayName-কে এসএমএস পাঠাব: \"$msg\"। হ্যাঁ বললে এখনই পাঠিয়ে দেব।"
+            "whatsapp_message" -> "$displayName-কে হোয়াটসঅ্যাপে মেসেজ লিখব: \"$msg\"। খুলে দেব? হ্যাঁ বলুন।"
+            else -> "$label করব? হ্যাঁ অথবা না বলুন।"
+        }
+        val detail = buildString {
+            append("Action: $label")
+            append("\nTo: $displayName ($number)")
+            if (msg.isNotBlank()) append("\nMessage: \"$msg\"")
+            append("\n\nSay \"হ্যাঁ / Yes\" to confirm or \"না / No\" to cancel.")
+        }
+
+        confirmRetryCount = 0
+        pendingChoiceCandidates = emptyList()
+        pendingChoiceContext = null
+        pendingMessageDraft = null
+        _uiState.value = _uiState.value.copy(
+            orbState = OrbState.SPEAKING,
+            statusText = "Asking permission · Say হ্যাঁ or না",
+            pendingConfirmation = PendingConfirmation(
+                title = label,
+                message = detail,
+                toolId = toolId,
+                arguments = resolvedArgs,
+                actionLabel = when (actionType) {
+                    "phone_call", "whatsapp_call" -> "Call Now"
+                    "sms" -> "Send SMS"
+                    else -> "Send / Open"
+                },
+                voicePrompt = spokenPrompt,
+                isListeningForVoiceConfirm = true
+            )
+        )
+        if (currentSettings.keepTranscriptHistory) {
+            viewModelScope.launch {
+                repository.addMessage(convId, "assistant", spokenPrompt, "bn", toolId)
+            }
+        }
+        voiceOrchestrator.speakExactText(
+            text = spokenPrompt,
+            wantsBangla = true,
+            settings = currentSettings,
+            routeMode = VoiceRouteMode.TTS_EXACT_ANNOUNCEMENT,
+            onDone = {
+                if (_uiState.value.pendingConfirmation != null) {
+                    listenForSpokenConfirmation()
+                }
+            },
+            onError = {
+                if (_uiState.value.pendingConfirmation != null) {
+                    listenForSpokenConfirmation()
+                }
+            }
+        )
+    }
+
+    private fun promptForContactChoiceByVoice(
+        convId: Long,
+        label: String,
+        args: Map<String, String>,
+        rawContact: String,
+        candidates: List<ContactMatch>,
+        currentSettings: NovaSettings
+    ) {
+        pendingChoiceCandidates = candidates
+        pendingChoiceContext = Triple(convId, label, args)
+        val banglaDigits = listOf("১", "২", "৩", "৪")
+        val listText = candidates.mapIndexed { idx, c ->
+            "${banglaDigits.getOrElse(idx) { (idx + 1).toString() }} নম্বর ${c.displayName}"
+        }.joinToString(", ")
+        val prompt = "$rawContact নামে একাধিক কন্টাক্ট পেয়েছি: $listText। কত নম্বরটাতে যোগাযোগ করব?"
+        _uiState.value = _uiState.value.copy(
+            orbState = OrbState.SPEAKING,
+            statusText = "Choose contact · Say 1, 2, or name"
+        )
+        viewModelScope.launch {
+            if (currentSettings.keepTranscriptHistory) {
+                repository.addMessage(convId, "assistant", prompt, "bn", "app_action")
+            }
+        }
+        voiceOrchestrator.speakExactText(
+            text = prompt,
+            wantsBangla = true,
+            settings = currentSettings,
+            routeMode = VoiceRouteMode.TTS_EXACT_ANNOUNCEMENT,
+            onDone = { listenForContactChoice() },
+            onError = { listenForContactChoice() }
+        )
+    }
+
+    private fun listenForContactChoice() {
+        val candidates = pendingChoiceCandidates
+        val ctx = pendingChoiceContext ?: return
+        if (candidates.isEmpty()) return
+        _uiState.value = _uiState.value.copy(
+            orbState = OrbState.LISTENING,
+            statusText = "Say 1, 2, or contact name..."
+        )
+        voice.startListening(
+            languageMode = settings.value.languageMode,
+            isConfirmationMode = true,
+            onPartial = { p -> _uiState.value = _uiState.value.copy(lastUserUtterance = p) },
+            onFinal = { reply ->
+                if (VoiceConfirmationDetector.detect(reply) == ConfirmationVerdict.NO) {
+                    clearPendingVoiceSlots()
+                    speakCancellation("ঠিক আছে, বাতিল করেছি।")
+                    return@startListening
+                }
+                val idx = VoiceConfirmationDetector.parseChoiceIndex(reply, candidates)
+                if (idx != null) {
+                    val chosen = candidates[idx]
+                    val (convId, label, args) = ctx
+                    clearPendingVoiceSlots()
+                    val resolvedArgs = args + mapOf(
+                        "contact" to chosen.phoneNumber,
+                        "displayName" to chosen.displayName
+                    )
+                    val actionType = args["actionType"].orEmpty()
+                    if (actionType in listOf("whatsapp_message", "sms") && args["message"].orEmpty().isBlank()) {
+                        promptForMessageBodyByVoice(convId, label, resolvedArgs, chosen.displayName, actionType, settings.value)
+                    } else {
+                        startSpokenConfirmation(convId, "app_action", resolvedArgs, label, chosen.displayName, settings.value)
+                    }
+                } else {
+                    clearPendingVoiceSlots()
+                    speakCancellation("কন্টাক্টটি বোঝা যায়নি। দয়া করে নামটি আবার বলুন।")
+                }
+            },
+            onError = {
+                clearPendingVoiceSlots()
+                _uiState.value = _uiState.value.copy(orbState = OrbState.IDLE, statusText = "Ready · Tap the orb to speak")
+            },
+            onNoSpeech = {
+                clearPendingVoiceSlots()
+                _uiState.value = _uiState.value.copy(orbState = OrbState.IDLE, statusText = "Ready · Tap the orb to speak")
+            }
+        )
+    }
+
+    private fun promptForMessageBodyByVoice(
+        convId: Long,
+        label: String,
+        resolvedArgs: Map<String, String>,
+        displayName: String,
+        actionType: String,
+        currentSettings: NovaSettings
+    ) {
+        pendingMessageDraft = Triple(convId, label, resolvedArgs)
+        val channel = if (actionType == "whatsapp_message") "হোয়াটসঅ্যাপে" else "এসএমএস-এ"
+        val prompt = "$displayName-কে $channel কী মেসেজ লিখব? বলুন।"
+        _uiState.value = _uiState.value.copy(
+            orbState = OrbState.SPEAKING,
+            statusText = "Waiting for message text..."
+        )
+        viewModelScope.launch {
+            if (currentSettings.keepTranscriptHistory) {
+                repository.addMessage(convId, "assistant", prompt, "bn", "app_action")
+            }
+        }
+        voiceOrchestrator.speakExactText(
+            text = prompt,
+            wantsBangla = true,
+            settings = currentSettings,
+            routeMode = VoiceRouteMode.TTS_EXACT_ANNOUNCEMENT,
+            onDone = { listenForMessageBody() },
+            onError = { listenForMessageBody() }
+        )
+    }
+
+    private fun listenForMessageBody() {
+        val draft = pendingMessageDraft ?: return
+        _uiState.value = _uiState.value.copy(
+            orbState = OrbState.LISTENING,
+            statusText = "Speak your message now..."
+        )
+        voice.startListening(
+            languageMode = settings.value.languageMode,
+            isConfirmationMode = false,
+            onPartial = { p -> _uiState.value = _uiState.value.copy(lastUserUtterance = p) },
+            onFinal = { body ->
+                if (VoiceConfirmationDetector.detect(body) == ConfirmationVerdict.NO && body.split(" ").size <= 2) {
+                    clearPendingVoiceSlots()
+                    speakCancellation("ঠিক আছে, মেসেজ বাতিল করেছি।")
+                    return@startListening
+                }
+                val (convId, label, args) = draft
+                pendingMessageDraft = null
+                val updatedArgs = args + mapOf("message" to body.trim())
+                val shownName = updatedArgs["displayName"].orEmpty().ifBlank { updatedArgs["contact"].orEmpty() }
+                startSpokenConfirmation(convId, "app_action", updatedArgs, label, shownName, settings.value)
+            },
+            onError = {
+                clearPendingVoiceSlots()
+                _uiState.value = _uiState.value.copy(orbState = OrbState.IDLE, statusText = "Ready · Tap the orb to speak")
+            },
+            onNoSpeech = {
+                clearPendingVoiceSlots()
+                _uiState.value = _uiState.value.copy(orbState = OrbState.IDLE, statusText = "Ready · Tap the orb to speak")
+            }
+        )
+    }
+
+    private fun listenForSpokenConfirmation() {
+        if (_uiState.value.pendingConfirmation == null) return
+        _uiState.value = _uiState.value.copy(
+            orbState = OrbState.LISTENING,
+            statusText = "Listening for হ্যাঁ / Yes or না / No...",
+            pendingConfirmation = _uiState.value.pendingConfirmation?.copy(isListeningForVoiceConfirm = true)
+        )
+        voice.startListening(
+            languageMode = settings.value.languageMode,
+            isConfirmationMode = true,
+            onPartial = { p -> _uiState.value = _uiState.value.copy(lastUserUtterance = p) },
+            onFinal = { reply ->
+                if (_uiState.value.pendingConfirmation == null) return@startListening
+                when (VoiceConfirmationDetector.detect(reply)) {
+                    ConfirmationVerdict.YES -> confirmPendingAction()
+                    ConfirmationVerdict.NO -> dismissPendingAction(spoken = true)
+                    ConfirmationVerdict.UNKNOWN -> {
+                        if (confirmRetryCount < 1) {
+                            confirmRetryCount += 1
+                            val retryMsg = "বুঝতে পারিনি। পাঠাতে চাইলে হ্যাঁ, আর বাতিল করতে না বলুন।"
+                            voiceOrchestrator.speakExactText(
+                                text = retryMsg,
+                                wantsBangla = true,
+                                settings = settings.value,
+                                routeMode = VoiceRouteMode.TTS_EXACT_ANNOUNCEMENT,
+                                onDone = {
+                                    if (_uiState.value.pendingConfirmation != null) {
+                                        listenForSpokenConfirmation()
+                                    }
+                                },
+                                onError = {
+                                    _uiState.value = _uiState.value.copy(
+                                        pendingConfirmation = _uiState.value.pendingConfirmation?.copy(isListeningForVoiceConfirm = false)
+                                    )
+                                }
+                            )
+                        } else {
+                            _uiState.value = _uiState.value.copy(
+                                orbState = OrbState.IDLE,
+                                statusText = "Tap Confirm or Cancel",
+                                pendingConfirmation = _uiState.value.pendingConfirmation?.copy(isListeningForVoiceConfirm = false)
+                            )
+                        }
+                    }
+                }
+            },
+            onError = {
+                _uiState.value = _uiState.value.copy(
+                    orbState = OrbState.IDLE,
+                    statusText = "Tap Confirm or Cancel",
+                    pendingConfirmation = _uiState.value.pendingConfirmation?.copy(isListeningForVoiceConfirm = false)
+                )
+            },
+            onNoSpeech = {
+                if (confirmRetryCount < 1 && _uiState.value.pendingConfirmation != null) {
+                    confirmRetryCount += 1
+                    listenForSpokenConfirmation()
+                } else {
+                    _uiState.value = _uiState.value.copy(
+                        orbState = OrbState.IDLE,
+                        statusText = "Tap Confirm or Cancel",
+                        pendingConfirmation = _uiState.value.pendingConfirmation?.copy(isListeningForVoiceConfirm = false)
+                    )
+                }
+            }
+        )
+    }
+
+    private fun speakCancellation(message: String) {
+        _uiState.value = _uiState.value.copy(
+            orbState = OrbState.IDLE,
+            statusText = "Action cancelled"
+        )
+        voiceOrchestrator.speakExactText(
+            text = message,
+            wantsBangla = true,
+            settings = settings.value,
+            routeMode = VoiceRouteMode.TTS_EXACT_ANNOUNCEMENT,
+            onDone = {
+                if (_voiceAgentActive.value) scheduleNextVoiceTurn(550L)
+            }
+        )
+    }
+
     fun consumeContactsPermissionPrompt() {
         _uiState.value = _uiState.value.copy(requestContactsPermission = false)
     }
 
+    fun consumeCallPhonePermissionPrompt() {
+        _uiState.value = _uiState.value.copy(requestCallPhonePermission = false)
+    }
+
+    fun consumeSendSmsPermissionPrompt() {
+        _uiState.value = _uiState.value.copy(requestSendSmsPermission = false)
+    }
+
     fun confirmPendingAction() {
         val pending = _uiState.value.pendingConfirmation ?: return
+        voice.stopListening()
+        clearPendingVoiceSlots()
         _uiState.value = _uiState.value.copy(pendingConfirmation = null)
+
+        val actionType = pending.arguments["actionType"].orEmpty()
+        // Request direct CALL_PHONE / SEND_SMS once per session for true hands-free execution;
+        // if declined, AppActionTool falls back smoothly to ACTION_DIAL / ACTION_SENDTO.
+        if (pending.toolId == "app_action" && actionType == "phone_call" &&
+            !app.appActionTool.hasCallPhonePermission() && !askedCallPermThisSession
+        ) {
+            askedCallPermThisSession = true
+            pendingActionAfterPermission = pending
+            _uiState.value = _uiState.value.copy(requestCallPhonePermission = true)
+            return
+        }
+        if (pending.toolId == "app_action" && actionType == "sms" &&
+            pending.arguments["message"].orEmpty().isNotBlank() &&
+            !app.appActionTool.hasSendSmsPermission() && !askedSmsPermThisSession
+        ) {
+            askedSmsPermThisSession = true
+            pendingActionAfterPermission = pending
+            _uiState.value = _uiState.value.copy(requestSendSmsPermission = true)
+            return
+        }
+
+        executeConfirmedAction(pending)
+    }
+
+    private fun executeConfirmedAction(pending: PendingConfirmation) {
+        val actionType = pending.arguments["actionType"].orEmpty()
+        // Pause continuous listening when placing an outgoing call so mic doesn't conflict with the call
+        if (actionType == "phone_call" || actionType == "whatsapp_call") {
+            restartListenJob?.cancel()
+            _voiceAgentActive.value = false
+        }
         viewModelScope.launch {
             val result = tools.execute(pending.toolId, pending.arguments)
             val convId = _activeConversationId.value ?: repository.createConversation(pending.title).also {
                 _activeConversationId.value = it
             }
+            val lang = LanguageDetector.detectLanguage(result.summary, settings.value.languageMode)
             finalizeAssistantReply(
                 convId = convId,
                 reply = result.summary,
-                detectedLang = "en",
+                detectedLang = lang,
                 toolName = pending.toolId,
                 sources = result.sources,
                 currentSettings = settings.value
@@ -681,12 +1357,17 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun dismissPendingAction() {
+    fun dismissPendingAction(spoken: Boolean = false) {
+        voice.stopListening()
+        clearPendingVoiceSlots()
         _uiState.value = _uiState.value.copy(
             pendingConfirmation = null,
             orbState = OrbState.IDLE,
             statusText = "Action cancelled"
         )
+        if (spoken) {
+            speakCancellation("ঠিক আছে, বাতিল করেছি।")
+        }
     }
 
     private suspend fun finalizeAssistantReply(
@@ -718,10 +1399,16 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             suggestedMemory = suggestedMemory
         )
         if (shouldSpeak) {
-            voice.speak(
+            val wantsBangla = replyLang == "bn" || replyLang == "mixed" || currentSettings.languageMode.code == "bn"
+            voiceOrchestrator.speakExactText(
                 text = reply,
-                detectedLanguage = replyLang,
+                wantsBangla = wantsBangla,
                 settings = currentSettings,
+                routeMode = if (voiceOrchestrator.fallbackManager.isLongFormText(reply)) {
+                    VoiceRouteMode.TTS_LONG_FORM
+                } else {
+                    VoiceRouteMode.TTS_EXACT_ANNOUNCEMENT
+                },
                 onDone = {
                     if (_voiceAgentActive.value) {
                         scheduleNextVoiceTurn(450L)
@@ -750,10 +1437,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             activeToolBanner = null
         )
         if (wasAgentActive && settings.value.autoSpeakReplies) {
-            voice.speak(
+            voiceOrchestrator.speakExactText(
                 text = message,
-                detectedLanguage = "en",
-                settings = settings.value
+                wantsBangla = false,
+                settings = settings.value,
+                routeMode = VoiceRouteMode.TTS_EXACT_ANNOUNCEMENT
             )
         }
     }
@@ -1136,6 +1824,62 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         showToast("Custom API key removed")
     }
 
+    fun saveOpenAiApiKey(rawKey: String, onSaved: () -> Unit = {}) {
+        apiKeyStore.saveOpenAiApiKey(rawKey).fold(
+            onSuccess = { mask ->
+                _hasOpenAiApiKey.value = true
+                _openAiApiKeyMask.value = mask
+                _openAiKeyFeedback.value = false to "Saved securely ($mask). Ready for ChatGPT images."
+                showToast("OpenAI API key saved securely")
+                onSaved()
+            },
+            onFailure = { e ->
+                _openAiKeyFeedback.value = true to (e.message ?: "Could not save OpenAI API key.")
+                showToast(e.message ?: "Could not save OpenAI API key.")
+            }
+        )
+    }
+
+    fun testOpenAiApiKey(rawDraftKey: String) {
+        val candidate = ApiKeyFormatter.normalize(rawDraftKey)
+            .ifEmpty { apiKeyStore.getOpenAiApiKey().orEmpty() }
+        if (candidate.isEmpty()) {
+            _openAiKeyFeedback.value = true to "Enter an OpenAI API key first to test."
+            return
+        }
+        if (!ApiKeyFormatter.looksValidOpenAiFormat(candidate)) {
+            _openAiKeyFeedback.value = true to "OpenAI API keys should start with \"sk-\" and have no spaces."
+            return
+        }
+        if (!hasInternetConnection()) {
+            _openAiKeyFeedback.value = true to "No internet connection to verify the OpenAI API key."
+            return
+        }
+        viewModelScope.launch {
+            _isTestingOpenAiKey.value = true
+            _openAiKeyFeedback.value = null
+            val result = com.example.tools.OpenAiImageGenerator.testApiKey(candidate)
+            _isTestingOpenAiKey.value = false
+            result.fold(
+                onSuccess = { msg ->
+                    _openAiKeyFeedback.value = false to msg
+                    showToast(msg)
+                },
+                onFailure = { e ->
+                    _openAiKeyFeedback.value = true to (e.message ?: "OpenAI API key test failed.")
+                }
+            )
+        }
+    }
+
+    fun clearOpenAiApiKey() {
+        apiKeyStore.clearOpenAiApiKey()
+        _hasOpenAiApiKey.value = false
+        _openAiApiKeyMask.value = ""
+        _openAiKeyFeedback.value = false to "OpenAI API key removed."
+        showToast("OpenAI API key removed")
+    }
+
     fun previewCurrentVoice() {
         val s = settings.value
         val sample = when (s.languageMode.code) {
@@ -1143,7 +1887,14 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             "en" -> "Hello! I am NOVA AI, your bilingual personal voice assistant. My voice is now clearer, warmer, and more natural."
             else -> "হ্যালো! আমি নোভা এআই। I am ready to talk clearly in both বাংলা and English."
         }
-        voice.previewVoice(s, sample, onError = { showToast(it) })
+        val wantsBangla = s.languageMode.code != "en"
+        voiceOrchestrator.speakExactText(
+            text = sample,
+            wantsBangla = wantsBangla,
+            settings = s,
+            routeMode = VoiceRouteMode.TTS_EXACT_ANNOUNCEMENT,
+            onError = { showToast(it) }
+        )
     }
 
     fun toggleWakeWord(enable: Boolean) {
@@ -1178,6 +1929,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         restartListenJob?.cancel()
         _voiceAgentActive.value = false
+        voiceOrchestrator.release()
         voice.release()
         wakeWord.stop()
         super.onCleared()

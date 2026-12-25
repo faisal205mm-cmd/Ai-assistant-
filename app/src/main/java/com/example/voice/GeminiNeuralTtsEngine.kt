@@ -104,40 +104,34 @@ object GeminiAudioParser {
  * Needs NO API key and NO billing. Falls back transparently to Android's on-device TTS when
  * offline or if the backend call fails.
  */
-class GeminiNeuralTtsEngine {
+class GeminiNeuralTtsEngine(
+    private val sharedOutputManager: AudioOutputManager? = null
+) {
 
     companion object {
-        val personas: List<NeuralVoicePersona> = listOf(
-            NeuralVoicePersona("Aoede", "Aoede", "Warm Female", true),
-            NeuralVoicePersona("Kore", "Kore", "Clear Female", true),
-            NeuralVoicePersona("Leda", "Leda", "Expressive Female", true),
-            NeuralVoicePersona("Zephyr", "Zephyr", "Soft Female", true),
-            NeuralVoicePersona("Charon", "Charon", "Calm Male", false),
-            NeuralVoicePersona("Puck", "Puck", "Friendly Male", false)
-        )
+        val personas: List<NeuralVoicePersona> = TTSVoiceConfig.personas
 
         fun resolvePersonaName(settings: NovaSettings): String {
-            val match = personas.firstOrNull { it.id.equals(settings.neuralVoiceName, true) }
-            return when {
-                settings.preferredGender == VoiceGender.MALE && (match == null || match.isFemale) -> "Charon"
-                settings.preferredGender == VoiceGender.FEMALE && (match == null || !match.isFemale) -> "Aoede"
-                match != null -> match.id
-                else -> "Aoede"
-            }
+            return TTSVoiceConfig.resolveTtsVoiceName(settings)
         }
     }
 
+    private val fallbackManager = VoiceFallbackManager()
     private val modelCache = ConcurrentHashMap<String, GenerativeModel>()
     private val trackLock = Any()
 
     @Volatile
     private var activeTrack: AudioTrack? = null
 
+    private val delegatedProvider: GeminiTTSProvider? = sharedOutputManager?.let {
+        GeminiTTSProvider(it, fallbackManager)
+    }
+
     @OptIn(PublicPreviewAPI::class)
-    private fun modelForVoice(voiceName: String): GenerativeModel {
-        return modelCache.getOrPut(voiceName) {
+    private fun modelForVoice(modelName: String, voiceName: String): GenerativeModel {
+        return modelCache.getOrPut("$modelName|$voiceName") {
             Firebase.ai.generativeModel(
-                modelName = TTS_MODEL_NAME,
+                modelName = modelName,
                 generationConfig = generationConfig {
                     responseModalities = listOf(ResponseModality.AUDIO)
                     speechConfig = SpeechConfig(voice = Voice(voiceName))
@@ -147,8 +141,9 @@ class GeminiNeuralTtsEngine {
     }
 
     /**
-     * Synthesizes [text] using Gemini Neural TTS and plays the 24kHz PCM audio through [AudioTrack].
-     * Returns true on full playback completion, or false if unavailable/failed so caller can fall back.
+     * Synthesizes [text] using Gemini TTS (`gemini-3.8-flash-tts`, fallback
+     * `gemini-3.8-flash-lite-tts`) and routes audio through the shared [AudioOutputManager]
+     * when available. Returns true on completion/playback start, false to fall back to device TTS.
      */
     suspend fun synthesizeAndPlay(
         text: String,
@@ -157,40 +152,60 @@ class GeminiNeuralTtsEngine {
         onStarted: (String) -> Unit,
         onAudioLevel: (Float) -> Unit
     ): Boolean = withContext(Dispatchers.IO) {
+        val provider = delegatedProvider
+        if (provider != null && sharedOutputManager != null) {
+            return@withContext provider.synthesizeAndPlay(
+                text = text,
+                wantsBangla = wantsBangla,
+                settings = settings,
+                onStarted = onStarted
+            )
+        }
+
         stop()
         val voiceName = resolvePersonaName(settings)
         val isFemale = personas.firstOrNull { it.id == voiceName }?.isFemale ?: true
-        val prompt = GeminiAudioParser.buildSpeechPrompt(text, wantsBangla, settings.voiceStyle, isFemale)
+        val prompt = TTSVoiceConfig.buildTtsSpeechPrompt(
+            text = text,
+            wantsBangla = wantsBangla,
+            style = settings.voiceStyle,
+            isFemale = isFemale,
+            isLongForm = fallbackManager.isLongFormText(text)
+        )
 
-        return@withContext try {
-            val response = withTimeout(TTS_TIMEOUT_MS) {
-                modelForVoice(voiceName).generateContent(prompt)
-            }
-            val inlineParts = response.candidates.firstOrNull()
-                ?.content?.parts
-                ?.filterIsInstance<InlineDataPart>()
-                ?.filter { !it.isThought && it.inlineData.isNotEmpty() }
-                .orEmpty()
-            val audioPart = inlineParts.firstOrNull { it.mimeType.startsWith("audio/", ignoreCase = true) }
-                ?: inlineParts.firstOrNull()
-                ?: run {
-                    Log.w(TAG, "No inline audio returned from $TTS_MODEL_NAME")
-                    return@withContext false
+        for (modelName in listOf(TTSVoiceConfig.TTS_PRIMARY_MODEL, TTSVoiceConfig.TTS_FALLBACK_MODEL)) {
+            try {
+                val response = withTimeout(TTSVoiceConfig.TTS_TIMEOUT_MS) {
+                    modelForVoice(modelName, voiceName).generateContent(prompt)
                 }
+                val inlineParts = response.candidates.firstOrNull()
+                    ?.content?.parts
+                    ?.filterIsInstance<InlineDataPart>()
+                    ?.filter { !it.isThought && it.inlineData.isNotEmpty() }
+                    .orEmpty()
+                val audioPart = inlineParts.firstOrNull { it.mimeType.startsWith("audio/", ignoreCase = true) }
+                    ?: inlineParts.firstOrNull()
+                    ?: continue
 
-            val rawBytes = audioPart.inlineData
-            if (rawBytes.isEmpty()) return@withContext false
-            val sampleRate = GeminiAudioParser.parseSampleRate(audioPart.mimeType)
-            val pcmBytes = GeminiAudioParser.stripWavHeaderIfPresent(rawBytes)
-            onStarted("NOVA Studio AI · $voiceName")
-            playPcm16(pcmBytes, sampleRate, onAudioLevel)
-            true
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Neural TTS unavailable (${e.javaClass.simpleName}: ${e.message}); falling back to device TTS")
-            false
+                val rawBytes = audioPart.inlineData
+                if (rawBytes.isEmpty()) continue
+                val sampleRate = GeminiAudioParser.parseSampleRate(audioPart.mimeType)
+                val pcmBytes = GeminiAudioParser.stripWavHeaderIfPresent(rawBytes)
+                val label = if (modelName == TTSVoiceConfig.TTS_PRIMARY_MODEL) {
+                    "NOVA Cinematic · $voiceName"
+                } else {
+                    "NOVA Lite TTS · $voiceName"
+                }
+                onStarted(label)
+                playPcm16(pcmBytes, sampleRate, onAudioLevel)
+                return@withContext true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Neural TTS ($modelName) unavailable (${e.javaClass.simpleName}); trying fallback")
+            }
         }
+        false
     }
 
     private fun playPcm16(pcmBytes: ByteArray, sampleRate: Int, onAudioLevel: (Float) -> Unit) {
@@ -262,6 +277,7 @@ class GeminiNeuralTtsEngine {
     }
 
     fun stop() {
+        delegatedProvider?.stop()
         val toRelease = synchronized(trackLock) {
             val current = activeTrack
             activeTrack = null

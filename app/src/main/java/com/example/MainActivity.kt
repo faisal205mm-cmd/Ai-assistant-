@@ -190,6 +190,10 @@ private fun NovaAppRoot(
     val customApiKeyMask by vm.customApiKeyMask.collectAsStateWithLifecycle()
     val isTestingApiKey by vm.isTestingApiKey.collectAsStateWithLifecycle()
     val apiKeyFeedback by vm.apiKeyFeedback.collectAsStateWithLifecycle()
+    val hasOpenAiApiKey by vm.hasOpenAiApiKey.collectAsStateWithLifecycle()
+    val openAiApiKeyMask by vm.openAiApiKeyMask.collectAsStateWithLifecycle()
+    val isTestingOpenAiKey by vm.isTestingOpenAiKey.collectAsStateWithLifecycle()
+    val openAiKeyFeedback by vm.openAiKeyFeedback.collectAsStateWithLifecycle()
 
     var notificationAccessEnabled by remember {
         mutableStateOf(ConnectedAppNotificationService.isAccessEnabled(context))
@@ -197,8 +201,13 @@ private fun NovaAppRoot(
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                notificationAccessEnabled = ConnectedAppNotificationService.isAccessEnabled(context)
+            when (event) {
+                Lifecycle.Event.ON_START -> vm.onAppForegrounded()
+                Lifecycle.Event.ON_RESUME -> {
+                    notificationAccessEnabled = ConnectedAppNotificationService.isAccessEnabled(context)
+                }
+                Lifecycle.Event.ON_STOP -> vm.onAppBackgrounded()
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -259,7 +268,26 @@ private fun NovaAppRoot(
 
     val contactsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         contactsGranted = granted
-        vm.showToast(if (granted) "Contacts access enabled for calling & WhatsApp messaging" else "Contacts permission denied. You can still enter phone numbers manually.")
+        if (granted) {
+            vm.onContactsPermissionGranted()
+            vm.showToast("Contacts indexed for voice calling & WhatsApp messaging")
+        } else {
+            vm.showToast("Contacts permission denied. You can still enter phone numbers manually.")
+        }
+    }
+
+    val callPhoneLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        vm.onCallPhonePermissionResult(granted)
+        if (!granted) {
+            vm.showToast("Opening dialer instead. Enable Phone permission for direct voice calling.")
+        }
+    }
+
+    val sendSmsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        vm.onSendSmsPermissionResult(granted)
+        if (!granted) {
+            vm.showToast("Opening SMS app instead. Enable SMS permission for direct voice sending.")
+        }
     }
 
     LaunchedEffect(launchedFromWakeWord) {
@@ -272,6 +300,20 @@ private fun NovaAppRoot(
         if (uiState.requestContactsPermission) {
             showContactsRationale = true
             vm.consumeContactsPermissionPrompt()
+        }
+    }
+
+    LaunchedEffect(uiState.requestCallPhonePermission) {
+        if (uiState.requestCallPhonePermission) {
+            vm.consumeCallPhonePermissionPrompt()
+            callPhoneLauncher.launch(Manifest.permission.CALL_PHONE)
+        }
+    }
+
+    LaunchedEffect(uiState.requestSendSmsPermission) {
+        if (uiState.requestSendSmsPermission) {
+            vm.consumeSendSmsPermissionPrompt()
+            sendSmsLauncher.launch(Manifest.permission.SEND_SMS)
         }
     }
 
@@ -520,6 +562,13 @@ private fun NovaAppRoot(
                                 onSaveApiKey = { key, onSaved -> vm.saveCustomGeminiApiKey(key, onSaved) },
                                 onTestApiKey = { key -> vm.testCustomGeminiApiKey(key) },
                                 onClearApiKey = { vm.clearCustomGeminiApiKey() },
+                                hasOpenAiApiKey = hasOpenAiApiKey,
+                                openAiApiKeyMask = openAiApiKeyMask,
+                                isTestingOpenAiKey = isTestingOpenAiKey,
+                                openAiKeyFeedback = openAiKeyFeedback,
+                                onSaveOpenAiApiKey = { key, onSaved -> vm.saveOpenAiApiKey(key, onSaved) },
+                                onTestOpenAiApiKey = { key -> vm.testOpenAiApiKey(key) },
+                                onClearOpenAiApiKey = { vm.clearOpenAiApiKey() },
                                 onUpdateSettings = { vm.updateSettings(it) },
                                 onPreviewVoice = { vm.previewCurrentVoice() },
                                 onRefreshVoices = { vm.refreshVoices() },
@@ -609,7 +658,7 @@ private fun NovaAppRoot(
         ConfirmationModal(
             pending = pending,
             onConfirm = { vm.confirmPendingAction() },
-            onDismiss = { vm.dismissPendingAction() }
+            onDismiss = { vm.dismissPendingAction(spoken = false) }
         )
     }
 }

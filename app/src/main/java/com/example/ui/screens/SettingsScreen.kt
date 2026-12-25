@@ -34,6 +34,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -95,6 +96,13 @@ fun SettingsScreen(
     onSaveApiKey: (String, () -> Unit) -> Unit = { _, _ -> },
     onTestApiKey: (String) -> Unit = {},
     onClearApiKey: () -> Unit = {},
+    hasOpenAiApiKey: Boolean = false,
+    openAiApiKeyMask: String = "",
+    isTestingOpenAiKey: Boolean = false,
+    openAiKeyFeedback: Pair<Boolean, String>? = null,
+    onSaveOpenAiApiKey: (String, () -> Unit) -> Unit = { _, _ -> },
+    onTestOpenAiApiKey: (String) -> Unit = {},
+    onClearOpenAiApiKey: () -> Unit = {},
     onUpdateSettings: ((NovaSettings) -> NovaSettings) -> Unit,
     onPreviewVoice: () -> Unit,
     onRefreshVoices: () -> Unit,
@@ -111,6 +119,8 @@ fun SettingsScreen(
     var confirmClearMemories by remember { mutableStateOf(false) }
     var apiKeyDraft by remember { mutableStateOf("") }
     var showApiKey by remember { mutableStateOf(false) }
+    var openAiKeyDraft by remember { mutableStateOf("") }
+    var showOpenAiKey by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -666,6 +676,184 @@ fun SettingsScreen(
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = "Encrypted on this device with Android Keystore and sent only in the x-goog-api-key header to Google Gemini. Primary: gemini-3.5-flash-lite (Fast) · Fallback: gemini-4-hydrogen.",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+            HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // OpenAI API Key Bar (directly below Gemini API Key bar)
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (hasOpenAiApiKey) NovaSuccess.copy(alpha = 0.14f) else ElectricViolet.copy(alpha = 0.14f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = if (hasOpenAiApiKey) Icons.Default.Key else Icons.Default.VerifiedUser,
+                        contentDescription = null,
+                        tint = if (hasOpenAiApiKey) NovaSuccess else NovaCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (hasOpenAiApiKey) {
+                            "OpenAI API Key Active · $openAiApiKeyMask"
+                        } else {
+                            "OpenAI / ChatGPT Images · Not configured"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (hasOpenAiApiKey) NovaSuccess else NovaCyan
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "OpenAI API Key (Optional)",
+                style = MaterialTheme.typography.labelLarge
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+
+            OutlinedTextField(
+                value = openAiKeyDraft,
+                onValueChange = { openAiKeyDraft = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("openai_api_key_input"),
+                singleLine = true,
+                placeholder = {
+                    Text(
+                        if (hasOpenAiApiKey) "Enter new key to replace saved OpenAI key"
+                        else "Paste your OpenAI API key (sk-...)"
+                    )
+                },
+                leadingIcon = {
+                    Icon(Icons.Default.Key, contentDescription = null, tint = ElectricViolet)
+                },
+                trailingIcon = {
+                    IconButton(
+                        onClick = { showOpenAiKey = !showOpenAiKey },
+                        modifier = Modifier.testTag("toggle_openai_api_key_visibility")
+                    ) {
+                        Icon(
+                            imageVector = if (showOpenAiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (showOpenAiKey) "Hide OpenAI API key" else "Show OpenAI API key",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                visualTransformation = if (showOpenAiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Done
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (openAiKeyDraft.isNotBlank()) {
+                            onSaveOpenAiApiKey(openAiKeyDraft) {
+                                openAiKeyDraft = ""
+                                showOpenAiKey = false
+                            }
+                        }
+                    }
+                ),
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = NovaCyan,
+                    unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    cursorColor = NovaCyan
+                )
+            )
+
+            openAiKeyFeedback?.let { (isError, msg) ->
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isError) Icons.Default.ErrorOutline else Icons.Default.CheckCircle,
+                        contentDescription = null,
+                        tint = if (isError) NovaError else NovaSuccess,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isError) NovaErrorSoft else NovaSuccess
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        onSaveOpenAiApiKey(openAiKeyDraft) {
+                            openAiKeyDraft = ""
+                            showOpenAiKey = false
+                        }
+                    },
+                    enabled = openAiKeyDraft.isNotBlank() && !isTestingOpenAiKey,
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("save_openai_api_key_button")
+                ) {
+                    Text("Save")
+                }
+
+                OutlinedButton(
+                    onClick = { onTestOpenAiApiKey(openAiKeyDraft) },
+                    enabled = (openAiKeyDraft.isNotBlank() || hasOpenAiApiKey) && !isTestingOpenAiKey,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("test_openai_api_key_button")
+                ) {
+                    if (isTestingOpenAiKey) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = NovaCyan
+                        )
+                    } else {
+                        Text("Test")
+                    }
+                }
+
+                if (hasOpenAiApiKey) {
+                    OutlinedButton(
+                        onClick = {
+                            openAiKeyDraft = ""
+                            showOpenAiKey = false
+                            onClearOpenAiApiKey()
+                        },
+                        enabled = !isTestingOpenAiKey,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = NovaError),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("clear_openai_api_key_button")
+                    ) {
+                        Text("Remove")
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Encrypted on this device with Android Keystore and used only for OpenAI/ChatGPT image generation (gpt-image-1 / dall-e-3).",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

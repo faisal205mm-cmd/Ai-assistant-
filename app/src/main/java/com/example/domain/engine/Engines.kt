@@ -25,8 +25,11 @@ interface VoiceEngine {
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
         onError: (String) -> Unit,
-        onNoSpeech: () -> Unit = {}
+        onNoSpeech: () -> Unit = {},
+        isConfirmationMode: Boolean = false
     )
+
+    fun setDynamicContactHints(names: List<String>) {}
 
     fun stopListening()
 

@@ -413,34 +413,48 @@ object VoiceCommandRouter {
     }
 
     private fun extractRecipient(raw: String): String {
-        return raw
-            .replace(Regex("\\b(call|phone|ring|dial|to|on|in|e|te|ke|koro|dao|please|pls|make|a|video|audio|voice|kor|din)\\b", RegexOption.IGNORE_CASE), " ")
-            .replace(Regex("কল দাও|কল করো|কল কর|ফোন করো|ফোন দাও|ফোন কর|ডায়াল করো|ডায়াল করো|কল|ফোন|ডায়াল|ডায়াল|কে|করো|দাও|কর|প্লিজ"), " ")
+        val cleaned = raw
+            .replace(Regex("\\b(call|phone|ring|dial|to|on|in|e|te|ke|re|koro|dao|de|dio|kor|please|pls|make|a|video|audio|voice|din|ekta|akta|একটা|একটি)\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("কল দাও|কল করো|কল কর|কল দে|ফোন করো|ফোন দাও|ফোন কর|ফোন দে|ডায়াল করো|ডায়াল করো|কল|ফোন|ডায়াল|ডায়াল|একটা|একটি|করো|দাও|কর|দিও|দে|প্লিজ"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
+        // Strip trailing Bangla dative case markers ("রহিমকে" -> "রহিম", "রহিমরে" -> "রহিম")
+        return cleaned.split(" ").joinToString(" ") { word ->
+            when {
+                word.length > 3 && (word.endsWith("কে") || word.endsWith("রে")) -> word.dropLast(2)
+                else -> word
+            }
+        }.trim()
     }
 
     private fun extractRecipientAndMessage(raw: String): Pair<String, String> {
+        val cleanedRaw = raw.trim()
+            .replace(Regex("^(please|pls|দয়া করে|প্লিজ)\\s+", RegexOption.IGNORE_CASE), "")
         val splitters = listOf(
             Regex("^(.+?)\\s*[:,-]\\s*(.+)$"),
-            Regex("^(.+?)\\s+(?:saying|that|message|msg|text|je|যে|বলে|লিখে)\\s+(.+)$", RegexOption.IGNORE_CASE),
-            Regex("^(.+?)\\s*(?:ke|কে)\\s+(?:sms|message|msg|text|মেসেজ|ম্যাসেজ|এসএমএস)?\\s*(?:dao|pathao|koro|send|পাঠাও|দাও|করো|লিখো)?\\s*(.*)$", RegexOption.IGNORE_CASE)
+            Regex("^(.+?)\\s+(?:saying|that|je|যে|বলে|লিখে)\\s+(.+)$", RegexOption.IGNORE_CASE),
+            Regex("^(.+?)\\s*(?:ke|re|কে|রে)\\s+(?:akta\\s+|ekta\\s+|একটা\\s+|একটি\\s+)?(?:sms|message|msg|text|মেসেজ|ম্যাসেজ|এসএমএস|এস এম এস|টেক্সট|বার্তা)\\s*(?:dao|pathao|pathiye dao|koro|send|likho|de|পাঠাও|পাঠিয়ে দাও|পাঠিয়ে দাও|দাও|করো|লিখো|দে)?\\s*(.*)$", RegexOption.IGNORE_CASE),
+            Regex("^(.+?)\\s*(?:ke|re|কে|রে)\\s+(?:dao|pathao|koro|send|likho|de|পাঠাও|দাও|করো|লিখো|দে)\\s+(.+)$", RegexOption.IGNORE_CASE),
+            Regex("^(?:send\\s+)?(?:a\\s+)?(?:sms|message|msg|text)\\s+(?:to\\s+)?([^\\s]+(?:\\s+[^\\s]+)?)(?:\\s+(?:saying|that)\\s+(.+)|\\s+(.+))?$", RegexOption.IGNORE_CASE)
         )
         for (regex in splitters) {
-            regex.find(raw.trim())?.let { m ->
+            regex.find(cleanedRaw)?.let { m ->
                 val c = extractRecipient(m.groupValues[1])
-                    .replace(Regex("\\b(sms|message|msg|text|send|write|likho|pathao)\\b", RegexOption.IGNORE_CASE), "")
-                    .replace(Regex("মেসেজ|ম্যাসেজ|এসএমএস|এস এম এস|বার্তা|পাঠাও|লিখো|দাও"), "")
+                    .replace(Regex("\\b(sms|message|msg|text|send|write|likho|pathao|akta|ekta|to|a)\\b", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("মেসেজ|ম্যাসেজ|এসএমএস|এস এম এস|টেক্সট|বার্তা|পাঠাও|লিখো|দাও|একটা|একটি"), "")
+                    .replace(Regex("\\s+"), " ")
                     .trim()
-                val body = m.groupValues.getOrNull(2).orEmpty().trim()
+                val body = m.groupValues.drop(2).firstOrNull { it.isNotBlank() }.orEmpty()
+                    .replace(Regex("^(je|যে|saying|that)\\s+", RegexOption.IGNORE_CASE), "")
+                    .trim()
                 if (c.isNotBlank()) return Pair(c, body)
             }
         }
-        val fallbackContact = raw
-            .replace(Regex("\\b(sms|message|msg|text|send|to|on|in|e|ke|dao|pathao|koro|please)\\b", RegexOption.IGNORE_CASE), " ")
-            .replace(Regex("মেসেজ|ম্যাসেজ|এসএমএস|এস এম এস|বার্তা|পাঠাও|দাও|করো|কে"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+        val fallbackContact = extractRecipient(
+            cleanedRaw
+                .replace(Regex("\\b(sms|message|msg|text|send|to|on|in|pathao|likho)\\b", RegexOption.IGNORE_CASE), " ")
+                .replace(Regex("মেসেজ|ম্যাসেজ|এসএমএস|এস এম এস|টেক্সট|বার্তা|পাঠাও|লিখো"), " ")
+        )
         return Pair(fallbackContact, "")
     }
 }

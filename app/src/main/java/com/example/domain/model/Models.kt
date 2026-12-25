@@ -158,7 +158,9 @@ data class PendingConfirmation(
     val message: String,
     val toolId: String,
     val arguments: Map<String, String>,
-    val actionLabel: String = "Proceed"
+    val actionLabel: String = "Proceed",
+    val voicePrompt: String = "",
+    val isListeningForVoiceConfirm: Boolean = false
 )
 
 data class ToolExecutionResult(

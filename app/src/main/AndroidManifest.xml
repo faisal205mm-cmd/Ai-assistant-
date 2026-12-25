@@ -14,8 +14,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
-    <!-- Contacts (requested at runtime only when calling/messaging saved contacts) -->
+    <!-- Contacts, Direct Call & Direct SMS (requested at runtime only when user confirms voice actions; falls back safely if denied) -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
 
     <!-- Android 11+ compliant package visibility for App Launcher, Connected App Actions & TTS/SpeechRecognizer -->
     <queries>

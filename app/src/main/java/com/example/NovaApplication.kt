@@ -16,6 +16,8 @@ import com.example.tools.ReminderTool
 import com.example.tools.ToolRegistry
 import com.example.tools.WebSearchTool
 import com.example.voice.AndroidVoiceEngine
+import com.example.voice.AudioOutputManager
+import com.example.voice.VoiceOrchestrator
 import com.example.wakeword.HeyNovaWakeWordEngine
 import com.example.workers.NovaNotificationChannels
 
@@ -30,7 +32,8 @@ class NovaApplication : Application() {
     val preferencesStore by lazy { UserPreferencesStore(this) }
     val repository by lazy { NovaRepository(database, preferencesStore) }
     val geminiService by lazy { GeminiAiService(customApiKeyProvider = { apiKeyStore.getGeminiApiKey() }) }
-    val voiceEngine by lazy { AndroidVoiceEngine(this) }
+    val audioOutputManager by lazy { AudioOutputManager(this) }
+    val voiceEngine by lazy { AndroidVoiceEngine(this, audioOutputManager) }
     val wakeWordEngine by lazy { HeyNovaWakeWordEngine(this) }
 
     val webSearchTool by lazy { WebSearchTool() }
@@ -57,8 +60,18 @@ class NovaApplication : Application() {
         )
     }
 
+    val voiceOrchestrator by lazy {
+        VoiceOrchestrator(
+            context = this,
+            audioOutputManager = audioOutputManager,
+            fallbackVoiceEngine = voiceEngine,
+            toolRegistry = toolRegistry
+        )
+    }
+
     override fun onCreate() {
         super.onCreate()
+        com.example.tools.OpenAiImageGenerator.customKeyProvider = { apiKeyStore.getOpenAiApiKey() }
         NovaNotificationChannels.ensureCreated(this)
     }
 }

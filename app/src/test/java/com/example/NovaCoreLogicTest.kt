@@ -134,6 +134,9 @@ class NovaCoreLogicTest {
         assertTrue(!com.example.core.ApiKeyFormatter.looksValidFormat("invalid key with spaces!"))
         assertEquals("DEMO••••••ABCD", com.example.core.ApiKeyFormatter.mask(sample))
         assertEquals("", com.example.core.ApiKeyFormatter.mask("   "))
+        assertTrue(com.example.core.ApiKeyFormatter.looksValidOpenAiFormat("sk-proj-1234567890abcdef1234"))
+        assertTrue(!com.example.core.ApiKeyFormatter.looksValidOpenAiFormat("AIzaSy1234567890abcdef1234"))
+        assertTrue(!com.example.core.ApiKeyFormatter.looksValidOpenAiFormat("sk-short"))
     }
 
     @Test
@@ -422,5 +425,93 @@ class NovaCoreLogicTest {
 
         val forcedMale = defaultFemale.copy(preferredGender = com.example.domain.model.VoiceGender.MALE, neuralVoiceName = "Aoede")
         assertEquals("Charon", com.example.voice.GeminiNeuralTtsEngine.resolvePersonaName(forcedMale))
+    }
+
+    @Test
+    fun contactMatcher_matchesBanglaEnglishBanglishAndTyposWithWhatsAppBoost() {
+        val contacts = listOf(
+            com.example.tools.ContactMatch("Rahim Vai", "+8801711111111", hasWhatsApp = true),
+            com.example.tools.ContactMatch("Rahim Office", "+8801722222222", hasWhatsApp = false),
+            com.example.tools.ContactMatch("Karim Uddin", "+8801733333333", hasWhatsApp = true),
+            com.example.tools.ContactMatch("Mom", "+8801744444444", hasWhatsApp = true),
+            com.example.tools.ContactMatch("Rafiqul Islam", "+8801755555555", hasWhatsApp = false),
+            com.example.tools.ContactMatch("Ashik", "+8801766666666", hasWhatsApp = true)
+        )
+
+        // Bangla script -> English saved contact
+        val bnRahimVai = com.example.tools.ContactMatcher.rankMatches("রহিম ভাই", contacts, preferWhatsApp = true)
+        assertTrue(bnRahimVai.isNotEmpty())
+        assertEquals("Rahim Vai", bnRahimVai.first().contact.displayName)
+        assertEquals("Rahim Vai", com.example.tools.ContactMatcher.pickUnambiguousWinner(bnRahimVai)?.contact?.displayName)
+
+        // Ambiguous short name -> returns multiple candidates for voice choice picker
+        val ambiguousRahim = com.example.tools.ContactMatcher.rankMatches("রহিম", contacts, preferWhatsApp = true)
+        assertTrue(ambiguousRahim.size >= 2)
+
+        // Bangla family word -> English "Mom"
+        val momMatch = com.example.tools.ContactMatcher.rankMatches("আম্মু", contacts, preferWhatsApp = true)
+        assertEquals("Mom", momMatch.firstOrNull()?.contact?.displayName)
+
+        // Phonetic spelling/STT typos
+        val kareem = com.example.tools.ContactMatcher.rankMatches("Kareem", contacts, preferWhatsApp = true)
+        assertEquals("Karim Uddin", kareem.firstOrNull()?.contact?.displayName)
+
+        val rofik = com.example.tools.ContactMatcher.rankMatches("Rofik", contacts)
+        assertEquals("Rafiqul Islam", rofik.firstOrNull()?.contact?.displayName)
+
+        val ashiq = com.example.tools.ContactMatcher.rankMatches("Ashiq", contacts)
+        assertEquals("Ashik", ashiq.firstOrNull()?.contact?.displayName)
+    }
+
+    @Test
+    fun voiceConfirmationDetector_andChoicePicker_handleBanglaBanglishEnglishSafely() {
+        assertEquals(com.example.domain.engine.ConfirmationVerdict.YES, com.example.domain.engine.VoiceConfirmationDetector.detect("হ্যাঁ"))
+        assertEquals(com.example.domain.engine.ConfirmationVerdict.YES, com.example.domain.engine.VoiceConfirmationDetector.detect("হ্যাঁ পাঠাও"))
+        assertEquals(com.example.domain.engine.ConfirmationVerdict.YES, com.example.domain.engine.VoiceConfirmationDetector.detect("জি কল করো"))
+        assertEquals(com.example.domain.engine.ConfirmationVerdict.YES, com.example.domain.engine.VoiceConfirmationDetector.detect("pathiye dao"))
+        assertEquals(com.example.domain.engine.ConfirmationVerdict.YES, com.example.domain.engine.VoiceConfirmationDetector.detect("yes send it"))
+
+        // Negations containing affirmative verbs MUST stay NO
+        assertEquals(com.example.domain.engine.ConfirmationVerdict.NO, com.example.domain.engine.VoiceConfirmationDetector.detect("কল করো না"))
+        assertEquals(com.example.domain.engine.ConfirmationVerdict.NO, com.example.domain.engine.VoiceConfirmationDetector.detect("পাঠাবে না"))
+        assertEquals(com.example.domain.engine.ConfirmationVerdict.NO, com.example.domain.engine.VoiceConfirmationDetector.detect("don't send"))
+        assertEquals(com.example.domain.engine.ConfirmationVerdict.NO, com.example.domain.engine.VoiceConfirmationDetector.detect("বাদ দাও"))
+        assertEquals(com.example.domain.engine.ConfirmationVerdict.NO, com.example.domain.engine.VoiceConfirmationDetector.detect("বাতিল"))
+
+        val candidates = listOf(
+            com.example.tools.ContactMatch("Rahim Vai", "+8801711111111"),
+            com.example.tools.ContactMatch("Rahim Office", "+8801722222222")
+        )
+        assertEquals(0, com.example.domain.engine.VoiceConfirmationDetector.parseChoiceIndex("১ নম্বর", candidates))
+        assertEquals(0, com.example.domain.engine.VoiceConfirmationDetector.parseChoiceIndex("প্রথমটা", candidates))
+        assertEquals(1, com.example.domain.engine.VoiceConfirmationDetector.parseChoiceIndex("second", candidates))
+        assertEquals(1, com.example.domain.engine.VoiceConfirmationDetector.parseChoiceIndex("2", candidates))
+        assertEquals(1, com.example.domain.engine.VoiceConfirmationDetector.parseChoiceIndex("office", candidates))
+    }
+
+    @Test
+    fun speechMatchSelector_prefersSavedContactHypothesis_andRouterHandlesColloquialBangla() {
+        val picked = com.example.domain.engine.SpeechMatchSelector.pickBest(
+            matches = listOf("call Raheem buy", "call Rahim Vai"),
+            confidenceScores = floatArrayOf(0.68f, 0.62f),
+            contactNames = listOf("Rahim Vai", "Karim")
+        )
+        assertEquals("call Rahim Vai", picked)
+
+        val callRe = com.example.domain.engine.VoiceCommandRouter.parse("রহিম ভাইরে কল দে")
+        assertNotNull(callRe)
+        assertEquals("phone_call", callRe?.args?.get("actionType"))
+        assertTrue(callRe?.args?.get("contact")?.contains("রহিম") == true)
+
+        val smsBn = com.example.domain.engine.VoiceCommandRouter.parse("আম্মুকে একটা মেসেজ দাও আমি আসছি")
+        assertNotNull(smsBn)
+        assertEquals("sms", smsBn?.args?.get("actionType"))
+        assertTrue(smsBn?.args?.get("contact")?.contains("আম্মু") == true)
+        assertTrue(smsBn?.args?.get("message")?.contains("আসছি") == true)
+
+        val waVideo = com.example.domain.engine.VoiceCommandRouter.parse("হোয়াটসঅ্যাপে করিমকে ভিডিও কল দাও")
+        assertNotNull(waVideo)
+        assertEquals("whatsapp_call", waVideo?.args?.get("actionType"))
+        assertEquals("video", waVideo?.args?.get("callMode"))
     }
 }

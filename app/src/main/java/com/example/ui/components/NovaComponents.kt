@@ -235,11 +235,28 @@ fun ConfirmationModal(
             )
         },
         text = {
-            Text(
-                text = pending.message,
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = pending.message,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (pending.isListeningForVoiceConfirm) {
+                    Surface(
+                        color = NovaCyan.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, NovaCyan.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Listening · Say \"হ্যাঁ / Yes\" or \"না / No\"",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = NovaCyan,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+            }
         },
         confirmButton = {
             Button(

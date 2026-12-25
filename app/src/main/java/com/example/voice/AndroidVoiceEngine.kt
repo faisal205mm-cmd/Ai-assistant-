@@ -64,7 +64,10 @@ private data class ActiveUtteranceCallbacks(
  * Google TTS fallback, chunked long-reply playback, AudioAttributes, AudioFocus,
  * pending-init queue, reliable onDone callbacks, and client-side interruption).
  */
-class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpeech.OnInitListener {
+class AndroidVoiceEngine(
+    private val context: Context,
+    sharedAudioOutputManager: AudioOutputManager? = null
+) : VoiceEngine, TextToSpeech.OnInitListener {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
@@ -76,12 +79,23 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
     private var audioFocusRequest: AudioFocusRequest? = null
     private var cachedVoices: List<Voice> = emptyList()
 
-    private val neuralTts = GeminiNeuralTtsEngine()
+    private val neuralTts = GeminiNeuralTtsEngine(sharedAudioOutputManager)
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var neuralSpeakJob: Job? = null
 
+    @Volatile
+    private var contactHintNames: List<String> = emptyList()
+
     private var pendingSpeech: PendingSpeech? = null
     private val utteranceCallbacks = ConcurrentHashMap<String, ActiveUtteranceCallbacks>()
+
+    override fun setDynamicContactHints(names: List<String>) {
+        contactHintNames = names
+            .map { it.trim() }
+            .filter { it.length in 2..40 }
+            .distinct()
+            .take(50)
+    }
 
     private val _isListening = MutableStateFlow(false)
     override val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
@@ -368,7 +382,8 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
         onError: (String) -> Unit,
-        onNoSpeech: () -> Unit
+        onNoSpeech: () -> Unit,
+        isConfirmationMode: Boolean
     ) {
         mainHandler.post {
             // Client-side interruption: cancel any ongoing TTS playback before listening.
@@ -440,8 +455,8 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                             _audioLevel.value = 0f
                             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                             val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
-                            val text = SpeechMatchSelector.pickBest(matches, scores)
-                            val rescued = text.ifBlank { lastGoodPartial.trim().takeIf { it.length >= 3 }.orEmpty() }
+                            val text = SpeechMatchSelector.pickBest(matches, scores, contactHintNames)
+                            val rescued = text.ifBlank { lastGoodPartial.trim().takeIf { it.length >= 2 }.orEmpty() }
                             _partialTranscript.value = rescued
                             if (rescued.isNotBlank() && !deliveredFinal) {
                                 deliveredFinal = true
@@ -471,9 +486,15 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 500L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1450L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+                    if (isConfirmationMode) {
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 220L)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
+                    } else {
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 500L)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1450L)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+                    }
                     val targetLocale = when (languageMode) {
                         LanguageMode.BANGLA -> "bn-BD"
                         LanguageMode.ENGLISH -> "en-US"
@@ -490,15 +511,24 @@ class AndroidVoiceEngine(private val context: Context) : VoiceEngine, TextToSpee
                             RecognizerIntent.EXTRA_ENABLE_FORMATTING,
                             RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY
                         )
-                        putStringArrayListExtra(
-                            RecognizerIntent.EXTRA_BIASING_STRINGS,
+                        val bias = if (isConfirmationMode) {
                             arrayListOf(
+                                "হ্যাঁ", "না", "পাঠাও", "কল করো", "বাদ দাও", "বাতিল",
+                                "Yes", "No", "Send", "Call", "Confirm", "Cancel",
+                                "প্রথম", "দ্বিতীয়", "এক", "দুই", "First", "Second"
+                            )
+                        } else {
+                            val base = mutableListOf(
                                 "NOVA", "WhatsApp", "YouTube", "ChatGPT", "Gemini",
                                 "NotebookLM", "Alarm", "Timer", "Flashlight", "Torch",
                                 "Hey Google", "হোয়াটসঅ্যাপ", "ইউটিউব", "চ্যাটজিপিটি",
-                                "জেমিনি", "নোটবুকএলএম", "অ্যালার্ম", "টাইমার", "টর্চ"
+                                "জেমিনি", "নোটবুকএলএম", "অ্যালার্ম", "টাইমার", "টর্চ",
+                                "এসএমএস", "কল দাও", "মেসেজ দাও"
                             )
-                        )
+                            base.addAll(contactHintNames.take(45))
+                            ArrayList(base.distinct().take(65))
+                        }
+                        putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, bias)
                     }
                 }
 
